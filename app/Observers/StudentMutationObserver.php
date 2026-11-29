@@ -3,6 +3,7 @@
 namespace App\Observers;
 
 use App\Models\StudentMutation;
+use App\Services\OutboxService;
 use App\Support\Webhook;
 
 class StudentMutationObserver
@@ -19,10 +20,15 @@ class StudentMutationObserver
             && $mutation->type === 'in'
             && $mutation->student
         ) {
-            Webhook::fire('student.created', Webhook::studentPayload($mutation->student, [
-                'via' => 'mutation_in',
-                'mutation_id' => $mutation->id,
-            ]));
+            app(OutboxService::class)->record(
+                aggregateType: 'student',
+                aggregateId: (string) $mutation->student->id,
+                eventType: 'student.created',
+                payload: Webhook::studentPayload($mutation->student, [
+                    'via' => 'mutation_in',
+                    'mutation_id' => $mutation->id,
+                ]),
+            );
         }
     }
 }

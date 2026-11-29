@@ -54,7 +54,7 @@ class EmisService
 
     public function storeEmisToken(string $token): bool
     {
-        $ttl = (int) env('EMIS_TOKEN_TTL', 7200);
+        $ttl = (int) config('services.emis.token_ttl', 7200);
         Cache::put(self::CACHE_KEY_SISWA, $token, now()->addSeconds($ttl));
 
         return true;
@@ -66,7 +66,7 @@ class EmisService
      */
     public function storeGtkCookies(array $cookies): bool
     {
-        $ttl = (int) env('EMIS_GTK_TOKEN_TTL', 28800); // 8 jam default
+        $ttl = (int) config('services.emis.gtk_token_ttl', 28800); // 8 jam default
         Cache::put(self::CACHE_KEY_GTK, $cookies, now()->addSeconds($ttl));
 
         return true;
@@ -122,7 +122,7 @@ class EmisService
         if (! $response->successful()) {
             Log::error('[EMIS] Gagal menarik siswa', [
                 'status' => $response->status(),
-                'body' => $response->body(),
+                'body_length' => strlen($response->body()),
             ]);
 
             return ['results' => [], 'total' => 0, 'last_page' => 1];
@@ -169,7 +169,7 @@ class EmisService
         if (! $response->successful()) {
             Log::error("[EMIS] Gagal menarik mutasi {$type}", [
                 'status' => $response->status(),
-                'body' => $response->body(),
+                'body_length' => strlen($response->body()),
             ]);
 
             return ['results' => [], 'total' => 0, 'last_page' => 1];
@@ -274,7 +274,9 @@ class EmisService
             return (string) $id; // Already encrypted
         }
 
-        $encrypted = openssl_encrypt((string) $id, 'AES-256-CBC', self::CRYPTO_KEY, 0, self::CRYPTO_IV);
+        $key = (string) config('services.emis.crypto_key', self::CRYPTO_KEY);
+        $iv = (string) config('services.emis.crypto_iv', self::CRYPTO_IV);
+        $encrypted = openssl_encrypt((string) $id, 'AES-256-CBC', $key, 0, $iv);
 
         return base64_encode($encrypted);
     }
@@ -295,9 +297,9 @@ class EmisService
             ->get(self::EMIS_BASE_URL."/v1/students/students/{$encryptedId}");
 
         if (! $response->successful()) {
-            Log::error("[EMIS] Gagal menarik detail siswa (ID: {$emisStudentId})", [
+            Log::error('[EMIS] Gagal menarik detail siswa', [
                 'status' => $response->status(),
-                'body' => $response->body(),
+                'body_length' => strlen($response->body()),
             ]);
 
             return null;
@@ -531,7 +533,7 @@ class EmisService
             'employment_status' => null, // Tidak tersedia di halaman list
             'functional_position' => null,
             'highest_education' => null,
-            'raw_data' => json_encode($emisData),
+            'raw_data' => $emisData,
         ];
     }
 }

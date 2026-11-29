@@ -56,28 +56,30 @@ class GeminiPpdbService
                 ."- 'regency': Kabupaten/Kota (biasanya Kab.)\n\n"
                 .'Pastikan format JSON yang dikembalikan valid.';
 
-            $response = Http::timeout(60)->post("https://generativelanguage.googleapis.com/v1beta/models/{$this->model}:generateContent?key={$this->apiKey}", [
-                'contents' => [
-                    [
-                        'parts' => [
-                            ['text' => $prompt],
-                            [
-                                'inlineData' => [
-                                    'mimeType' => $mimeType,
-                                    'data' => $base64File,
+            $response = Http::timeout(60)
+                ->withHeaders(['x-goog-api-key' => $this->apiKey])
+                ->post("https://generativelanguage.googleapis.com/v1beta/models/{$this->model}:generateContent", [
+                    'contents' => [
+                        [
+                            'parts' => [
+                                ['text' => $prompt],
+                                [
+                                    'inlineData' => [
+                                        'mimeType' => $mimeType,
+                                        'data' => $base64File,
+                                    ],
                                 ],
                             ],
                         ],
                     ],
-                ],
-                'generationConfig' => [
-                    'responseMimeType' => 'application/json',
-                    'temperature' => 0.1,
-                ],
-            ]);
+                    'generationConfig' => [
+                        'responseMimeType' => 'application/json',
+                        'temperature' => 0.1,
+                    ],
+                ]);
 
             if (! $response->successful()) {
-                Log::error('[GEMINI PPDB] API Error', ['status' => $response->status(), 'body' => $response->body()]);
+                Log::error('[GEMINI PPDB] API Error', ['status' => $response->status()]);
 
                 return null;
             }
@@ -90,7 +92,10 @@ class GeminiPpdbService
             return json_decode($jsonResult, true);
 
         } catch (\Exception $e) {
-            Log::error('[GEMINI PPDB] Exception', ['error' => $e->getMessage()]);
+            $safeError = $this->apiKey !== ''
+                ? str_replace($this->apiKey, '[REDACTED]', $e->getMessage())
+                : $e->getMessage();
+            Log::error('[GEMINI PPDB] Exception', ['error' => mb_substr($safeError, 0, 240)]);
 
             return null;
         }

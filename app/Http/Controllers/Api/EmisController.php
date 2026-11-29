@@ -103,7 +103,7 @@ class EmisController extends Controller
         return response()->json([
             'success' => true,
             'message' => 'Token diterima! Silakan klik tombol "Tarik Data" di aplikasi untuk memulai sinkronisasi.',
-            'ttl_seconds' => (int) env('EMIS_TOKEN_TTL', 7200),
+            'ttl_seconds' => (int) config('services.emis.token_ttl', 7200),
         ]);
     }
 
@@ -155,7 +155,7 @@ class EmisController extends Controller
             return response()->json([
                 'success' => true,
                 'message' => 'Cookie GTK diterima! Data guru & staf siap disinkronisasi.',
-                'ttl_seconds' => (int) env('EMIS_GTK_TOKEN_TTL', 28800),
+                'ttl_seconds' => (int) config('services.emis.gtk_token_ttl', 28800),
             ]);
         }
 
@@ -263,7 +263,9 @@ class EmisController extends Controller
         Cache::put('emis:sync:cancel', true, now()->addMinutes(5));
 
         // Hapus cache progress agar UI langsung berhenti
+        Cache::forget('emis:pull:progress');
         Cache::forget('emis:sync:progress');
+        Cache::forget('emis_gtk:pull:progress');
 
         return response()->json([
             'success' => true,
@@ -428,7 +430,7 @@ class EmisController extends Controller
         $page = $paginator->getCollection();
 
         // Bulk lookup identitas GTK untuk seluruh halaman (tanpa N+1)
-        $columns = ['nik', 'nuptk', 'nip', 'npk'];
+        $columns = ['emis_gtk_id', 'nik', 'nuptk', 'nip', 'npk'];
         $values = [];
         foreach ($columns as $col) {
             $values[$col] = $page->pluck($col)->filter()->unique()->values()->all();
@@ -729,7 +731,7 @@ class EmisController extends Controller
         return response()->json([
             'success' => true,
             'message' => 'Status pembaruan EMIS berhasil dicatat.',
-            'data' => $updated,
+            'data' => $this->pii->sanitize($updated->toArray(), $this->piiLevel($request)),
         ]);
     }
 

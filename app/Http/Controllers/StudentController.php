@@ -266,7 +266,7 @@ class StudentController extends Controller
             DocumentVerification::TYPE_BIODATA,
             $student,
             [
-                'madrasah' => Setting::get('madrasah_name', env('MADRASAH_NAME', 'MTs')),
+                'madrasah' => Setting::get('madrasah_name', config('app.madrasah_name', 'MTs')),
                 'nama' => $student->name,
                 'nisn' => $student->nisn,
                 'nik' => $student->nik,
@@ -278,8 +278,8 @@ class StudentController extends Controller
 
         $pdf = Pdf::loadView('pdf.student-biodata', [
             'student' => $student,
-            'madrasahName' => Setting::get('madrasah_name', env('MADRASAH_NAME', 'MTs Negeri Contoh')),
-            'madrasahAddress' => Setting::get('school_address', env('MADRASAH_ADDRESS', 'Jl. Contoh No. 1')),
+            'madrasahName' => Setting::get('madrasah_name', config('app.madrasah_name', 'MTs Negeri Contoh')),
+            'madrasahAddress' => Setting::get('school_address', config('app.madrasah_address', 'Jl. Contoh No. 1')),
             'qrDataUri' => Qr::dataUri($verification->verifyUrl()),
             'verifyUrl' => $verification->verifyUrl(),
         ]);
@@ -299,15 +299,15 @@ class StudentController extends Controller
         }
 
         $rombel = Rombel::with(['cohorts' => function ($q) {
-            $q->where('status', 'active')->with('student');
+            $q->where('status', 'active')->whereHas('student')->with('student');
         }, 'academicYear'])->findOrFail($rombelId);
 
-        $students = $rombel->cohorts->pluck('student')->sortBy('name');
+        $students = $rombel->cohorts->pluck('student')->filter()->sortBy('name');
 
         $pdf = Pdf::loadView('pdf.exam-cards', [
             'rombel' => $rombel,
             'students' => $students,
-            'madrasahName' => Setting::get('madrasah_name', env('MADRASAH_NAME', 'MTs Negeri Contoh')),
+            'madrasahName' => Setting::get('madrasah_name', config('app.madrasah_name', 'MTs Negeri Contoh')),
             'examName' => $request->input('exam_name', 'Ujian Akhir Semester'),
         ]);
 
@@ -382,9 +382,21 @@ class StudentController extends Controller
 
             $students = $query->orderBy('name')->get();
 
+            $sanitizeCsvCell = static function ($value): string|int {
+                if (is_int($value)) {
+                    return $value;
+                }
+                $text = (string) ($value ?? '');
+                if ($text !== '' && $text !== '-' && in_array($text[0], ['=', '+', '-', '@', "\t", "\r"], true)) {
+                    return "'".$text;
+                }
+
+                return $text;
+            };
+
             $no = 1;
             foreach ($students as $student) {
-                fputcsv($file, [
+                fputcsv($file, array_map($sanitizeCsvCell, [
                     $no++,
                     $student->currentCohort?->rombel?->name ?? '-',
                     '-', // NO ABSEN belum di-mapping
@@ -397,7 +409,7 @@ class StudentController extends Controller
                     $student->birth_date ? $student->birth_date->format('d/m/Y') : '',
                     $student->prev_school_name,
                     $student->status_label,
-                ], ';');
+                ]), ';');
             }
 
             fclose($file);
@@ -431,7 +443,7 @@ class StudentController extends Controller
         $pdf = Pdf::loadView('pdf.student-report', [
             'students' => $students,
             'type' => $type,
-            'madrasahName' => Setting::get('madrasah_name', env('MADRASAH_NAME', 'MTs Negeri Contoh')),
+            'madrasahName' => Setting::get('madrasah_name', config('app.madrasah_name', 'MTs Negeri Contoh')),
         ]);
 
         $pdf->setPaper('a4', 'landscape'); // Format laporan tabel lebih cocok landscape
@@ -977,16 +989,23 @@ class StudentController extends Controller
             return back()->with('error', 'NSM belum diatur di pengaturan aplikasi.');
         }
 
-        // Cast to string and allow nullable for ones without NIS
-        $students = Student::whereNull('nis_local')
-            ->orWhere('nis_local', '')
-            ->get();
+        // Cast to string and allow nullable for active students without NIS
+        $studentIds = Student::where('status', 'active')
+            ->where(function ($q) {
+                $q->whereNull('nis_local')->orWhere('nis_local', '');
+            })
+            ->pluck('id');
 
         $generated = 0;
         $failedDuplicates = 0;
 
-        DB::transaction(function () use ($nsm, $students, &$generated, &$failedDuplicates) {
-            foreach ($students as $student) {
+        DB::transaction(function () use ($nsm, $studentIds, &$generated, &$failedDuplicates) {
+            foreach ($studentIds as $studentId) {
+                $student = Student::whereKey($studentId)->lockForUpdate()->first();
+                if (! $student || filled($student->nis_local)) {
+                    continue;
+                }
+
                 $firstCohort = $student->cohorts()->with('academicYear')->orderBy('created_at', 'asc')->first();
                 if (! $firstCohort || ! $firstCohort->academicYear) {
                     continue;
@@ -1001,23 +1020,22 @@ class StudentController extends Controller
                 $entryYear = substr($yearParts[0], -2);
                 $prefix = $nsm.$entryYear;
 
-                // Lock for update row to avoid race conditions
-                $student->lockForUpdate();
-                $lastStudent = Student::where('nis_local', 'like', $prefix.'%')
+                $lastStudent = Student::withTrashed()
+                    ->where('nis_local', 'like', $prefix.'%')
+                    ->lockForUpdate()
                     ->orderBy('nis_local', 'desc')
                     ->first();
 
                 $urut = 1;
                 if ($lastStudent && $lastStudent->nis_local) {
-                    $lastUrut = (int) substr($lastStudent->nis_local, 14, 4);
+                    $lastUrut = (int) substr($lastStudent->nis_local, strlen($prefix), 4);
                     $urut = $lastUrut + 1;
                 }
 
-                $nism = $prefix.str_pad($urut, 4, '0', STR_PAD_LEFT);
+                $nism = $prefix.str_pad((string) $urut, 4, '0', STR_PAD_LEFT);
 
                 // Check duplicate before update
-                if (Student::where('nis_local', $nism)->exists()) {
-                    $this->fresh();
+                if (Student::withTrashed()->where('nis_local', $nism)->exists()) {
                     $failedDuplicates++;
 
                     continue;

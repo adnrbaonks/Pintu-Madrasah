@@ -122,8 +122,8 @@ class BkController extends Controller
 
         $pdf = Pdf::loadView('pdf.summon-letter', [
             'record' => $bk,
-            'madrasahName' => Setting::get('madrasah_name', env('MADRASAH_NAME', 'MTs')),
-            'madrasahAddress' => Setting::get('school_address', env('MADRASAH_ADDRESS', '')),
+            'madrasahName' => Setting::get('madrasah_name', config('app.madrasah_name', 'MTs')),
+            'madrasahAddress' => Setting::get('school_address', config('app.madrasah_address', '')),
             'nsm' => Setting::get('nsm', ''),
             'headmaster' => Setting::get('headmaster_name', ''),
             'headmasterNip' => Setting::get('headmaster_nip', ''),

@@ -142,25 +142,15 @@ class ApiKeyService
     }
 
     /**
-     * Cari dan verifikasi API key secara constant-time (mendukung key_hash maupun dual-read plaintext transisi).
+     * Cari dan verifikasi API key menggunakan hash SHA-256 secara constant-time tanpa fallback plaintext.
      */
     public function findMatchingClient(string $providedKey): ?ApiClient
     {
         $hash = hash('sha256', $providedKey);
 
-        // 1. Lookup via key_hash
         $candidate = ApiClient::where('key_hash', $hash)->first();
         if ($candidate && hash_equals((string) $candidate->key_hash, $hash)) {
             return $candidate;
-        }
-
-        // 2. Fallback dual-read untuk baris transisi yang hanya memiliki api_key plaintext
-        $legacyCandidate = ApiClient::whereNotNull('api_key')
-            ->where('api_key', $providedKey)
-            ->first();
-
-        if ($legacyCandidate && hash_equals((string) $legacyCandidate->api_key, $providedKey)) {
-            return $legacyCandidate;
         }
 
         return null;

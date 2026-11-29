@@ -551,9 +551,11 @@ class StaffChangeRequestService
                     continue;
                 }
 
+                $normalizedValue = $this->validateProposedFieldValue($lockedStaff, (string) $item->field, $item->proposed_value);
+
                 $beforePayload[$item->field] = $lockedStaff->getAttribute($item->field);
-                $lockedStaff->setAttribute($item->field, $item->proposed_value);
-                $afterPayload[$item->field] = $item->proposed_value;
+                $lockedStaff->setAttribute($item->field, $normalizedValue);
+                $afterPayload[$item->field] = $normalizedValue;
 
                 $item->update([
                     'owner_system' => $ownerSystem,
@@ -819,13 +821,24 @@ class StaffChangeRequestService
         $items = [];
 
         foreach ($proposedChanges as $field => $proposedValue) {
-            if (! array_key_exists($field, $dictionary)) {
+            if (! is_string($field) || ! array_key_exists($field, $dictionary)) {
                 continue;
             }
 
+            if ($proposedValue !== null && ! is_scalar($proposedValue)) {
+                throw ValidationException::withMessages([
+                    "changes.{$field}" => "Nilai perubahan untuk '{$field}' harus berupa teks atau angka.",
+                ]);
+            }
+
+            $normalizedProposed = $this->validateProposedFieldValue($staff, $field, $proposedValue);
             $currentValue = $staff->getAttribute($field);
-            $currentString = ($currentValue === null || $currentValue === '') ? null : (string) $currentValue;
-            $proposedString = ($proposedValue === null || $proposedValue === '') ? null : (string) $proposedValue;
+            if ($currentValue instanceof \DateTimeInterface) {
+                $currentString = $currentValue->format('Y-m-d');
+            } else {
+                $currentString = ($currentValue === null || $currentValue === '') ? null : (string) $currentValue;
+            }
+            $proposedString = ($normalizedProposed === null || $normalizedProposed === '') ? null : (string) $normalizedProposed;
 
             if ($currentString === $proposedString) {
                 continue;
@@ -845,6 +858,137 @@ class StaffChangeRequestService
         return $items;
     }
 
+    private function validateProposedFieldValue(Staff $staff, string $field, mixed $rawValue): mixed
+    {
+        if ($rawValue === null || (is_string($rawValue) && trim($rawValue) === '')) {
+            if (in_array($field, ['full_name_with_titles', 'gender', 'employment_status'], true)) {
+                throw ValidationException::withMessages([
+                    "changes.{$field}" => "Field '{$field}' tidak boleh dikosongkan.",
+                ]);
+            }
+
+            return null;
+        }
+
+        $value = trim((string) $rawValue);
+
+        switch ($field) {
+            case 'nik':
+                if (! preg_match('/^\d{16}$/', $value)) {
+                    throw ValidationException::withMessages([
+                        'changes.nik' => 'NIK harus terdiri dari tepat 16 digit angka.',
+                    ]);
+                }
+                if (Staff::withTrashed()->where('nik', $value)->where('id', '!=', $staff->id)->exists()) {
+                    throw ValidationException::withMessages([
+                        'changes.nik' => 'NIK sudah terdaftar pada data GTK lain.',
+                    ]);
+                }
+
+                return $value;
+
+            case 'nip':
+                if (mb_strlen($value) > 18 || ! preg_match('/^[0-9A-Za-z.\-\s]+$/', $value)) {
+                    throw ValidationException::withMessages([
+                        'changes.nip' => 'Format NIP tidak valid (maksimal 18 karakter).',
+                    ]);
+                }
+                if (Staff::withTrashed()->where('nip', $value)->where('id', '!=', $staff->id)->exists()) {
+                    throw ValidationException::withMessages([
+                        'changes.nip' => 'NIP sudah terdaftar pada data GTK lain.',
+                    ]);
+                }
+
+                return $value;
+
+            case 'nuptk':
+                if (mb_strlen($value) > 30) {
+                    throw ValidationException::withMessages([
+                        'changes.nuptk' => 'NUPTK maksimal 30 karakter.',
+                    ]);
+                }
+                if (Staff::withTrashed()->where('nuptk', $value)->where('id', '!=', $staff->id)->exists()) {
+                    throw ValidationException::withMessages([
+                        'changes.nuptk' => 'NUPTK sudah terdaftar pada data GTK lain.',
+                    ]);
+                }
+
+                return $value;
+
+            case 'npk':
+                if (mb_strlen($value) > 50) {
+                    throw ValidationException::withMessages([
+                        'changes.npk' => 'NPK maksimal 50 karakter.',
+                    ]);
+                }
+
+                return $value;
+
+            case 'gender':
+                $upper = strtoupper($value);
+                if (! in_array($upper, ['L', 'P'], true)) {
+                    throw ValidationException::withMessages([
+                        'changes.gender' => 'Jenis kelamin harus L atau P.',
+                    ]);
+                }
+
+                return $upper;
+
+            case 'birth_date':
+            case 'civil_rank_tmt':
+                if (! preg_match('/^\d{4}-\d{2}-\d{2}$/', $value)) {
+                    throw ValidationException::withMessages([
+                        "changes.{$field}" => "Format tanggal '{$field}' harus YYYY-MM-DD.",
+                    ]);
+                }
+                [$y, $m, $d] = array_map('intval', explode('-', $value));
+                if (! checkdate($m, $d, $y)) {
+                    throw ValidationException::withMessages([
+                        "changes.{$field}" => "Tanggal '{$field}' tidak valid.",
+                    ]);
+                }
+
+                return $value;
+
+            case 'graduation_year':
+                if (! preg_match('/^\d{4}$/', $value) || (int) $value < 1950 || (int) $value > 2100) {
+                    throw ValidationException::withMessages([
+                        'changes.graduation_year' => 'Tahun lulus harus berupa 4 digit tahun yang valid (1950–2100).',
+                    ]);
+                }
+
+                return (int) $value;
+
+            case 'email':
+                if (mb_strlen($value) > 255 || filter_var($value, FILTER_VALIDATE_EMAIL) === false) {
+                    throw ValidationException::withMessages([
+                        'changes.email' => 'Format alamat email tidak valid.',
+                    ]);
+                }
+
+                return $value;
+
+            case 'tpg_status':
+            case 'is_active':
+                if (! in_array(strtolower($value), ['0', '1', 'true', 'false'], true)) {
+                    throw ValidationException::withMessages([
+                        "changes.{$field}" => "Nilai '{$field}' harus boolean.",
+                    ]);
+                }
+
+                return in_array(strtolower($value), ['1', 'true'], true) ? '1' : '0';
+
+            default:
+                if (mb_strlen($value) > 255) {
+                    throw ValidationException::withMessages([
+                        "changes.{$field}" => "Nilai '{$field}' maksimal 255 karakter.",
+                    ]);
+                }
+
+                return $value;
+        }
+    }
+
     /**
      * @param  array<int, UploadedFile>  $attachments
      */
@@ -859,7 +1003,10 @@ class StaffChangeRequestService
                 }
 
                 $attachmentId = (string) Str::uuid();
-                $ext = $file->getClientOriginalExtension() ?: 'bin';
+                $ext = strtolower((string) ($file->extension() ?: $file->getClientOriginalExtension() ?: 'bin'));
+                if (! preg_match('/^[a-z0-9]{1,8}$/', $ext)) {
+                    $ext = 'bin';
+                }
                 $relativePath = "archives/staff_change_attachment/{$attachmentId}.{$ext}";
                 $contents = file_get_contents($file->getRealPath());
 

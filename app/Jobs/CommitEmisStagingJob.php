@@ -290,12 +290,17 @@ class CommitEmisStagingJob implements ShouldQueue
 
             } catch (\Throwable $e) {
                 $stats['failed']++;
-                Log::error("[JOB] Gagal commit NISN: {$staging->nisn}", ['error' => $e->getMessage()]);
+                $safeReason = self::humanReason($e);
+                Log::error('[JOB] Gagal commit staging siswa', [
+                    'staging_id' => $staging->id,
+                    'exception' => $e::class,
+                    'error' => $safeReason,
+                ]);
                 if (count($stats['failures']) < 50) {
                     $stats['failures'][] = [
                         'nisn' => $staging->nisn,
                         'name' => $staging->name,
-                        'reason' => self::humanReason($e),
+                        'reason' => $safeReason,
                     ];
                 }
             }

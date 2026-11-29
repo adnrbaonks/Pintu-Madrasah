@@ -3,6 +3,7 @@
 namespace App\Jobs;
 
 use App\Models\EmisGtkStaging;
+use App\Services\EmisImportSessionService;
 use App\Services\EmisService;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
@@ -28,22 +29,57 @@ class PullEmisGtkDataJob implements ShouldQueue
             $page = 1;
             $perPage = 50;
             $totalFetched = 0;
+            $lockSeconds = max(60, (int) config('data_ownership.emis_import.staging_lock_seconds', 600));
+            $waitSeconds = max(1, (int) config('data_ownership.emis_import.staging_lock_wait_seconds', 10));
 
             do {
+                if (Cache::pull('emis:sync:cancel')) {
+                    Cache::put('emis_gtk:pull:progress', [
+                        'progress' => 100,
+                        'status' => 'Penarikan data GTK dibatalkan oleh operator.',
+                    ], now()->addMinutes(30));
+
+                    return;
+                }
+
                 $response = $emisService->fetchGtkList($page, $perPage);
                 $results = $response['results'];
                 $lastPage = $response['last_page'];
                 $total = $response['total'];
 
-                foreach ($results as $gtkData) {
-                    $parsed = $emisService->parseEmisGtkRaw($gtkData);
+                Cache::lock(EmisImportSessionService::STAGING_MUTATION_LOCK_KEY, $lockSeconds)
+                    ->block($waitSeconds, function () use ($emisService, $results, &$totalFetched): void {
+                        foreach ($results as $gtkData) {
+                            $parsed = $emisService->parseEmisGtkRaw($gtkData);
+                            $uuid = $parsed['emis_gtk_id'] ?? null;
 
-                    EmisGtkStaging::updateOrCreate(
-                        ['emis_gtk_id' => $parsed['emis_gtk_id']],
-                        $parsed
-                    );
-                    $totalFetched++;
-                }
+                            if (filled($uuid)) {
+                                $isCommitted = EmisGtkStaging::query()
+                                    ->where('emis_gtk_id', $uuid)
+                                    ->where('status', 'committed')
+                                    ->exists();
+
+                                if ($isCommitted) {
+                                    continue;
+                                }
+
+                                $existing = EmisGtkStaging::query()
+                                    ->where('emis_gtk_id', $uuid)
+                                    ->where('status', '!=', 'committed')
+                                    ->first();
+
+                                if ($existing !== null) {
+                                    $existing->update($parsed + ['status' => 'pending']);
+                                } else {
+                                    EmisGtkStaging::create($parsed + ['status' => 'pending']);
+                                }
+                            } else {
+                                EmisGtkStaging::create($parsed + ['status' => 'pending']);
+                            }
+
+                            $totalFetched++;
+                        }
+                    });
 
                 $progress = $total > 0 ? min(100, round(($totalFetched / $total) * 100)) : 100;
                 Cache::put('emis_gtk:pull:progress', [
@@ -61,11 +97,15 @@ class PullEmisGtkDataJob implements ShouldQueue
 
             Log::info("[EMIS GTK] Penarikan selesai. Total: $totalFetched");
 
-        } catch (\Exception $e) {
-            Log::error('[EMIS GTK] Error PullEmisGtkDataJob: '.$e->getMessage());
+        } catch (\Throwable $e) {
+            $safeReason = app(EmisImportSessionService::class)->sanitizeFailureReason($e);
+            Log::error('[EMIS GTK] Error PullEmisGtkDataJob', [
+                'exception' => $e::class,
+                'reason' => $safeReason,
+            ]);
             Cache::put('emis_gtk:pull:progress', [
                 'progress' => 100,
-                'status' => 'Gagal: '.$e->getMessage(),
+                'status' => 'Gagal: '.$safeReason,
                 'error' => true,
             ], now()->addHours(2));
         }

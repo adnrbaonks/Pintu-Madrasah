@@ -19,7 +19,12 @@ class WebhookPublisher
         'npk',
         'kk_number',
         'family_card_number',
+        'kip_number',
+        'father_nik',
+        'mother_nik',
+        'guardian_nik',
         'emis_student_id',
+        'emis_gtk_id',
         'emis_id',
     ];
 
@@ -35,6 +40,9 @@ class WebhookPublisher
         'religion',
         'address',
         'phone',
+        'father_phone',
+        'mother_phone',
+        'guardian_phone',
         'email',
         'father_name',
         'mother_name',

@@ -40,6 +40,26 @@ return [
         'model' => env('GEMINI_MODEL', 'gemini-1.5-flash'),
     ],
 
+    'emis' => [
+        'token_ttl' => (int) env('EMIS_TOKEN_TTL', 21600),
+        'gtk_token_ttl' => (int) env('EMIS_GTK_TOKEN_TTL', 21600),
+        'crypto_key' => env('EMIS_CRYPTO_KEY', 'a2c36eb2w1em50d6665dc5d61a68b400'),
+        'crypto_iv' => env('EMIS_CRYPTO_IV', 'emisBase64IVkeys'),
+    ],
+
+    'google_drive' => [
+        'service_account_json' => env('GOOGLE_SERVICE_ACCOUNT_JSON'),
+        'client_id' => env('GDRIVE_CLIENT_ID'),
+        'client_secret' => env('GDRIVE_CLIENT_SECRET'),
+        'refresh_token' => env('GDRIVE_REFRESH_TOKEN'),
+        'folder_id' => env('GOOGLE_DRIVE_FOLDER_ID', env('GDRIVE_FOLDER_ID')),
+        'public_sharing' => (bool) env('GOOGLE_DRIVE_PUBLIC_SHARING', false),
+    ],
+
+    'api_gateway' => [
+        'legacy_env_key' => env('API_GATEWAY_KEY'),
+    ],
+
     'webhooks' => [
         'queue' => env('WEBHOOK_QUEUE', 'webhooks'),
         'require_https' => env('WEBHOOK_REQUIRE_HTTPS', true),

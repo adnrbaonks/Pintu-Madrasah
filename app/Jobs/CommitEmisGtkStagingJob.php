@@ -361,12 +361,14 @@ class CommitEmisGtkStagingJob implements ShouldQueue
                         $staging->update(['status' => 'committed', 'error_message' => null]);
                         $processed++;
                     } catch (\Throwable $e) {
-                        $this->markFailed($staging, $e->getMessage());
+                        $safeReason = app(EmisImportSessionService::class)->sanitizeFailureReason($e);
+                        $this->markFailed($staging, $safeReason);
                         $failed++;
                         $needsReviewCount++;
                         Log::warning('[EMIS GTK] Gagal commit staging', [
                             'staging_id' => $staging->id,
-                            'error' => $e->getMessage(),
+                            'exception' => $e::class,
+                            'error' => $safeReason,
                         ]);
                     }
 
@@ -397,10 +399,14 @@ class CommitEmisGtkStagingJob implements ShouldQueue
 
                 Log::info("[EMIS GTK] Commit selesai. Berhasil: {$processed}, gagal: {$failed}");
             } catch (\Exception $e) {
-                Log::error('[EMIS GTK] Error CommitEmisGtkStagingJob: '.$e->getMessage());
+                $safeReason = app(EmisImportSessionService::class)->sanitizeFailureReason($e);
+                Log::error('[EMIS GTK] Error CommitEmisGtkStagingJob', [
+                    'exception' => $e::class,
+                    'error' => $safeReason,
+                ]);
                 Cache::put('emis_gtk:commit:progress', [
                     'progress' => 100,
-                    'status' => 'Gagal: '.$e->getMessage(),
+                    'status' => 'Gagal: '.$safeReason,
                     'error' => true,
                 ], now()->addHours(2));
             }

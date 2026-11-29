@@ -16,7 +16,7 @@ class StudentDocumentController extends Controller
      */
     public function upload(Request $request, Student $student)
     {
-        \Log::info('[UPLOAD] Request masuk untuk siswa: '.$student->id, $request->all());
+        abort_unless($request->user()?->can('edit_students'), 403);
 
         try {
             $request->validate([
@@ -24,12 +24,14 @@ class StudentDocumentController extends Controller
                 'file' => 'required|file|mimes:pdf,jpg,jpeg,png|max:5120', // Max 5MB
             ]);
         } catch (ValidationException $e) {
-            \Log::error('[UPLOAD] Validasi gagal: ', $e->errors());
+            \Log::warning('[UPLOAD] Validasi dokumen siswa gagal', [
+                'student_id' => $student->id,
+                'fields' => array_keys($e->errors()),
+            ]);
             throw $e;
         }
 
         $file = $request->file('file');
-        \Log::info('[UPLOAD] Validasi sukses. File: '.$file->getClientOriginalName().' | Size: '.$file->getSize());
 
         // Simpan file sementara di storage lokal (private)
         // Proses upload ke GDrive & verifikasi AI akan dilakukan oleh Queue Worker
@@ -37,7 +39,11 @@ class StudentDocumentController extends Controller
         $mimeType = $file->getMimeType();
         $fileSize = $file->getSize();
 
-        $filename = Str::random(40).'.'.$file->getClientOriginalExtension();
+        $safeExtension = strtolower((string) ($file->extension() ?: 'bin'));
+        if (! in_array($safeExtension, ['pdf', 'jpg', 'jpeg', 'png'], true)) {
+            $safeExtension = 'bin';
+        }
+        $filename = Str::random(40).'.'.$safeExtension;
         $path = $file->storeAs('temp_docs', $filename);
 
         // 1. Buat atau update record di database dengan status 'processing'

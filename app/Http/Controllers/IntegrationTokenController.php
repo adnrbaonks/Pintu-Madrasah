@@ -16,6 +16,8 @@ class IntegrationTokenController extends Controller
 
     public function store(Request $request): RedirectResponse
     {
+        abort_unless($request->user()?->can('sync_emis'), 403, 'Anda tidak memiliki izin menerbitkan token integrasi EMIS.');
+
         $validated = $request->validate([
             'purpose' => [
                 'required',
@@ -46,6 +48,8 @@ class IntegrationTokenController extends Controller
 
     public function revoke(Request $request, IntegrationToken $integrationToken): RedirectResponse
     {
+        abort_unless($request->user()?->can('sync_emis'), 403, 'Anda tidak memiliki izin mencabut token integrasi EMIS.');
+
         $this->tokenService->revoke($integrationToken, $request->user());
 
         return back()->with('success', "Token bookmarklet '{$integrationToken->label}' telah dicabut.");
