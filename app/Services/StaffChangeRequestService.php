@@ -870,6 +870,10 @@ class StaffChangeRequestService
             return null;
         }
 
+        if (is_bool($rawValue)) {
+            $rawValue = $rawValue ? '1' : '0';
+        }
+
         $value = trim((string) $rawValue);
 
         switch ($field) {
@@ -936,19 +940,22 @@ class StaffChangeRequestService
 
             case 'birth_date':
             case 'civil_rank_tmt':
-                if (! preg_match('/^\d{4}-\d{2}-\d{2}$/', $value)) {
-                    throw ValidationException::withMessages([
-                        "changes.{$field}" => "Format tanggal '{$field}' harus YYYY-MM-DD.",
-                    ]);
-                }
-                [$y, $m, $d] = array_map('intval', explode('-', $value));
-                if (! checkdate($m, $d, $y)) {
-                    throw ValidationException::withMessages([
-                        "changes.{$field}" => "Tanggal '{$field}' tidak valid.",
-                    ]);
+                if (preg_match('/^(\d{4})-(\d{2})-(\d{2})(?:[T\s].*)?$/', $value, $dateMatches)) {
+                    $y = (int) $dateMatches[1];
+                    $m = (int) $dateMatches[2];
+                    $d = (int) $dateMatches[3];
+                    if (! checkdate($m, $d, $y)) {
+                        throw ValidationException::withMessages([
+                            "changes.{$field}" => "Tanggal '{$field}' tidak valid.",
+                        ]);
+                    }
+
+                    return sprintf('%04d-%02d-%02d', $y, $m, $d);
                 }
 
-                return $value;
+                throw ValidationException::withMessages([
+                    "changes.{$field}" => "Format tanggal '{$field}' harus YYYY-MM-DD.",
+                ]);
 
             case 'graduation_year':
                 if (! preg_match('/^\d{4}$/', $value) || (int) $value < 1950 || (int) $value > 2100) {

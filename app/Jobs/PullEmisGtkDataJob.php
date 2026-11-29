@@ -6,6 +6,7 @@ use App\Models\EmisGtkStaging;
 use App\Services\EmisImportSessionService;
 use App\Services\EmisService;
 use Illuminate\Bus\Queueable;
+use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
@@ -18,6 +19,8 @@ class PullEmisGtkDataJob implements ShouldQueue
     use Dispatchable, InteractsWithQueue, Queueable, SerializesModels;
 
     public $timeout = 600;
+
+    public int $tries = 3;
 
     public function handle(EmisService $emisService): void
     {
@@ -33,7 +36,7 @@ class PullEmisGtkDataJob implements ShouldQueue
             $waitSeconds = max(1, (int) config('data_ownership.emis_import.staging_lock_wait_seconds', 10));
 
             do {
-                if (Cache::pull('emis:sync:cancel')) {
+                if (Cache::pull('emis_gtk:sync:cancel')) {
                     Cache::put('emis_gtk:pull:progress', [
                         'progress' => 100,
                         'status' => 'Penarikan data GTK dibatalkan oleh operator.',
@@ -97,6 +100,15 @@ class PullEmisGtkDataJob implements ShouldQueue
 
             Log::info("[EMIS GTK] Penarikan selesai. Total: $totalFetched");
 
+        } catch (LockTimeoutException) {
+            Log::warning('[EMIS GTK] Lock mutasi staging sedang sibuk; menunda ulang PullEmisGtkDataJob.');
+            Cache::put('emis_gtk:pull:progress', [
+                'progress' => 0,
+                'status' => 'Menunggu sinkronisasi GTK lain selesai...',
+            ], now()->addMinutes(30));
+            $this->release(30);
+
+            return;
         } catch (\Throwable $e) {
             $safeReason = app(EmisImportSessionService::class)->sanitizeFailureReason($e);
             Log::error('[EMIS GTK] Error PullEmisGtkDataJob', [

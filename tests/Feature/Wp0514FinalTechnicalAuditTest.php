@@ -407,19 +407,19 @@ class Wp0514FinalTechnicalAuditTest extends TestCase
     public function test_leger_rejects_grade_and_formula_mutations_when_academic_year_is_locked(): void
     {
         $operator = User::factory()->create(['role' => 'operator']);
-        $lockedYear = AcademicYear::create([
+        $lockedYear = AcademicYear::factory()->create([
             'year' => '2025/2026',
             'semester' => 'Ganjil',
             'is_active' => false,
             'is_locked' => true,
         ]);
-        $class = SchoolClass::create(['name' => 'VII', 'grade_level' => 7]);
-        $rombel = Rombel::create([
+        $class = SchoolClass::factory()->create(['grade_level' => 7]);
+        $rombel = Rombel::factory()->create([
             'name' => 'VII-A',
             'academic_year_id' => $lockedYear->id,
             'class_id' => $class->id,
         ]);
-        $subject = Subject::create(['code' => 'MTK', 'name' => 'Matematika', 'grade_level' => 7, 'kkm' => 75]);
+        $subject = Subject::factory()->create(['code' => 'MTK', 'name' => 'Matematika', 'grade_level' => 7, 'kkm' => 75]);
         $student = Student::factory()->create();
 
         $this->actingAs($operator)->postJson('/kelas/leger/grade', [
@@ -736,6 +736,15 @@ class Wp0514FinalTechnicalAuditTest extends TestCase
                 'nik' => $staffB->nik,
             ],
         ])->assertStatus(422);
+
+        // 4. Tanggal ISO-8601 dan boolean native false diterima secara valid
+        $this->actingAs($guruUser)->post('/profil-gtk/pengajuan', [
+            'reason' => 'Pembaruan TMT golongan dan status TPG',
+            'changes' => [
+                'civil_rank_tmt' => '2024-01-15T00:00:00.000000Z',
+                'tpg_status' => false,
+            ],
+        ])->assertRedirect();
     }
 
     public function test_student_graduation_records_transactional_outbox_emis_task_and_deactivates_cohorts(): void
@@ -772,16 +781,46 @@ class Wp0514FinalTechnicalAuditTest extends TestCase
         $this->assertSame('graduated', $student->fresh()->status);
         $this->assertSame('inactive', $cohort->fresh()->status);
 
-        $this->assertTrue(
-            OutboxEvent::where('event_type', 'student.mutated')
-                ->where('aggregate_id', $student->id)
-                ->exists()
+        $this->assertSame(
+            1,
+            OutboxEvent::where('event_type', 'student.mutated')->count(),
+            'Kelulusan 1 siswa harus menghasilkan tepat 1 event student.mutated tanpa duplikasi.'
         );
         $this->assertDatabaseHas('emis_update_tasks', [
             'entity_type' => 'student',
             'entity_id' => $student->id,
             'source_type' => 'student_graduation',
         ]);
+
+        // Verifikasi promote mengaktifkan kembali cohort target yang sudah ada tetapi berstatus inactive
+        $nextYear = AcademicYear::factory()->create([
+            'year' => '2026/2027',
+            'semester' => 'Ganjil',
+            'is_active' => false,
+            'is_locked' => false,
+        ]);
+        $nextRombel = Rombel::factory()->create([
+            'name' => 'IX-B',
+            'academic_year_id' => $nextYear->id,
+            'class_id' => $class->id,
+        ]);
+        $promotedStudent = Student::factory()->create(['status' => 'active']);
+        $inactiveTargetCohort = StudentAcademicCohort::create([
+            'student_id' => $promotedStudent->id,
+            'academic_year_id' => $nextYear->id,
+            'rombel_id' => $rombel->id,
+            'semester' => 'Ganjil',
+            'status' => 'inactive',
+        ]);
+
+        $this->actingAs($operator)->post('/siswa/kenaikan-kelas/promote', [
+            'student_ids' => [$promotedStudent->id],
+            'target_academic_year_id' => $nextYear->id,
+            'target_rombel_id' => $nextRombel->id,
+        ])->assertRedirect();
+
+        $this->assertSame('active', $inactiveTargetCohort->fresh()->status);
+        $this->assertSame($nextRombel->id, $inactiveTargetCohort->fresh()->rombel_id);
 
         // Verifikasi tambahan PII keys pada WebhookPublisher
         $this->assertContains('emis_gtk_id', WebhookPublisher::PII_KEYS);

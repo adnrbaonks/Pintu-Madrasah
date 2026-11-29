@@ -15,7 +15,7 @@ return [
 
     'name' => env('APP_NAME', 'Laravel'),
 
-    'madrasah_name' => env('MADRASAH_NAME', 'MTs Negeri 1 Sumedang'),
+    'madrasah_name' => env('MADRASAH_NAME', 'MTs Negeri'),
 
     'madrasah_address' => env('MADRASAH_ADDRESS', ''),
 

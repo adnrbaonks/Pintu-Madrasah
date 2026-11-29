@@ -41,8 +41,8 @@ return [
     ],
 
     'emis' => [
-        'token_ttl' => (int) env('EMIS_TOKEN_TTL', 21600),
-        'gtk_token_ttl' => (int) env('EMIS_GTK_TOKEN_TTL', 21600),
+        'token_ttl' => (int) env('EMIS_TOKEN_TTL', 7200),
+        'gtk_token_ttl' => (int) env('EMIS_GTK_TOKEN_TTL', 28800),
         'crypto_key' => env('EMIS_CRYPTO_KEY', 'a2c36eb2w1em50d6665dc5d61a68b400'),
         'crypto_iv' => env('EMIS_CRYPTO_IV', 'emisBase64IVkeys'),
     ],

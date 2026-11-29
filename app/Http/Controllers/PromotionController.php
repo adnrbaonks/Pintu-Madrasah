@@ -98,12 +98,17 @@ class PromotionController extends Controller
                     ->where('status', 'active')
                     ->update(['status' => 'inactive']);
 
-                $exists = StudentAcademicCohort::where('student_id', $studentId)
+                $existingCohort = StudentAcademicCohort::where('student_id', $studentId)
                     ->where('academic_year_id', $request->target_academic_year_id)
                     ->where('semester', $targetAcademicYear->semester)
-                    ->exists();
+                    ->first();
 
-                if (! $exists) {
+                if ($existingCohort !== null) {
+                    $existingCohort->update([
+                        'rombel_id' => $request->target_rombel_id,
+                        'status' => 'active',
+                    ]);
+                } else {
                     StudentAcademicCohort::create([
                         'student_id' => $studentId,
                         'academic_year_id' => $request->target_academic_year_id,
@@ -142,16 +147,14 @@ class PromotionController extends Controller
 
         DB::transaction(function () use ($request) {
             $students = Student::whereIn('id', $request->student_ids)->lockForUpdate()->get();
-            $graduatedIds = [];
-
             foreach ($students as $student) {
                 $oldStatus = $student->status;
                 if ($oldStatus === 'graduated') {
                     continue;
                 }
 
+                // StudentObserver::updated() mencatat OutboxEvent 'student.mutated' di dalam transaksi ini.
                 $student->update(['status' => 'graduated']);
-                $graduatedIds[] = (string) $student->id;
 
                 StudentAcademicCohort::where('student_id', $student->id)
                     ->where('status', 'active')
@@ -164,18 +167,6 @@ class PromotionController extends Controller
                     sourceId: null,
                     changedFields: ['status' => ['old_value' => $oldStatus, 'new_value' => 'graduated']],
                     actorId: $request->user()?->id,
-                );
-            }
-
-            if ($graduatedIds !== []) {
-                app(OutboxService::class)->record(
-                    aggregateType: 'student_batch',
-                    aggregateId: (string) $graduatedIds[0],
-                    eventType: 'student.mutated',
-                    payload: [
-                        'student_ids' => $graduatedIds,
-                        'reason' => 'graduated',
-                    ],
                 );
             }
         });

@@ -175,7 +175,7 @@ class PrintController extends Controller
     /**
      * @return Collection<string, string|null>
      */
-    private function publicPrintSettings()
+    private function publicPrintSettings(): Collection
     {
         return Setting::query()
             ->whereNotIn('key', Setting::SECRET_KEYS)

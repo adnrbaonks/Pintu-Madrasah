@@ -261,6 +261,7 @@ class EmisController extends Controller
     {
         // Beri tanda ke worker agar berhenti (jika didukung)
         Cache::put('emis:sync:cancel', true, now()->addMinutes(5));
+        Cache::put('emis_gtk:sync:cancel', true, now()->addMinutes(5));
 
         // Hapus cache progress agar UI langsung berhenti
         Cache::forget('emis:pull:progress');
@@ -412,6 +413,7 @@ class EmisController extends Controller
             Cache::forget('emis_gtk:pull:progress');
         }
 
+        Cache::forget('emis_gtk:sync:cancel');
         PullEmisGtkDataJob::dispatch()->onQueue('emis');
 
         return response()->json([

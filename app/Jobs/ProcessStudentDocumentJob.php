@@ -76,9 +76,6 @@ class ProcessStudentDocumentJob implements ShouldQueue
             throw new \RuntimeException('Gagal memproses dokumen dengan AI Gemini. Hasil kosong atau terjadi error API.');
         }
 
-        // 4. Hapus file sementara lokal di temp_docs setelah ekstraksi AI berhasil
-        @unlink($fullPath);
-
         $updates = [];
         $outboundChanges = [];
 
@@ -135,6 +132,11 @@ class ProcessStudentDocumentJob implements ShouldQueue
 
         // 5. Dispatch background job untuk upload ke GDrive
         UploadToGoogleDriveJob::dispatch('student_document', $document->id);
+
+        // 6. Hapus file sementara hanya setelah seluruh pembaruan DB dan dispatch GDrive berhasil
+        if (file_exists($fullPath)) {
+            @unlink($fullPath);
+        }
 
         Log::info('[JOB] Dokumen siswa berhasil diverifikasi AI secara lokal dan diteruskan ke GDrive job', [
             'student_id' => $student->id,
