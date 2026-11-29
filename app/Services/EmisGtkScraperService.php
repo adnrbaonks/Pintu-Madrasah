@@ -6,6 +6,7 @@ use App\Models\EmisGtkStaging;
 use App\Models\Setting;
 use GuzzleHttp\Client;
 use GuzzleHttp\Cookie\CookieJar;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
 use Symfony\Component\DomCrawler\Crawler;
 
@@ -33,12 +34,13 @@ class EmisGtkScraperService
 
     public function __construct()
     {
+        $caFile = '/etc/ssl/certs/ca-certificates.crt';
         $this->cookieJar = new CookieJar;
         $this->http = new Client([
             'cookies' => $this->cookieJar,
             'timeout' => 30,
             'connect_timeout' => 10,
-            'verify' => false,
+            'verify' => file_exists($caFile) ? $caFile : true,
             'headers' => [
                 'User-Agent' => 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36',
                 'Accept' => 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
@@ -73,10 +75,14 @@ class EmisGtkScraperService
                 'message' => "Berhasil mengimpor {$imported} data PTK dari {$pages} halaman.",
             ];
         } catch (\Throwable $e) {
-            Log::error('EMIS GTK Scraper error: '.$e->getMessage(), ['trace' => $e->getTraceAsString()]);
+            $safeReason = app(EmisImportSessionService::class)->sanitizeFailureReason($e);
+            Log::error('EMIS GTK Scraper error', [
+                'exception' => $e::class,
+                'reason' => $safeReason,
+            ]);
 
             return ['success' => false, 'imported' => 0, 'pages' => 0,
-                'message' => 'Error: '.$e->getMessage()];
+                'message' => 'Error: '.$safeReason];
         }
     }
 
@@ -129,10 +135,17 @@ class EmisGtkScraperService
                 break;
             }
 
-            foreach ($rows as $row) {
-                $this->upsertRow($row);
-                $totalImported++;
-            }
+            $lockSeconds = max(60, (int) config('data_ownership.emis_import.staging_lock_seconds', 600));
+            $waitSeconds = max(1, (int) config('data_ownership.emis_import.staging_lock_wait_seconds', 10));
+
+            Cache::lock(EmisImportSessionService::STAGING_MUTATION_LOCK_KEY, $lockSeconds)
+                ->block($waitSeconds, function () use ($rows, &$totalImported): void {
+                    foreach ($rows as $row) {
+                        if ($this->upsertRow($row)) {
+                            $totalImported++;
+                        }
+                    }
+                });
 
             $hasNext = $this->hasNextPage($html, $page);
             $page++;
@@ -150,7 +163,7 @@ class EmisGtkScraperService
      *
      * @param  array<string, mixed>  $row
      */
-    private function upsertRow(array $row): void
+    private function upsertRow(array $row): bool
     {
         $identity = [];
 
@@ -165,7 +178,27 @@ class EmisGtkScraperService
             $identity = ['full_name_with_titles' => $row['full_name_with_titles']];
         }
 
-        EmisGtkStaging::updateOrCreate($identity, $row + ['status' => 'pending']);
+        $existingCommitted = EmisGtkStaging::query()
+            ->where($identity)
+            ->where('status', 'committed')
+            ->exists();
+
+        if ($existingCommitted) {
+            return false;
+        }
+
+        $existing = EmisGtkStaging::query()
+            ->where($identity)
+            ->where('status', '!=', 'committed')
+            ->first();
+
+        if ($existing !== null) {
+            $existing->update($row + ['status' => 'pending']);
+        } else {
+            EmisGtkStaging::create($identity + $row + ['status' => 'pending']);
+        }
+
+        return true;
     }
 
     /**

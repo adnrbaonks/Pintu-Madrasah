@@ -7,6 +7,7 @@ use App\Models\User;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Validation\Rule;
+use Illuminate\Validation\ValidationException;
 use Inertia\Inertia;
 use Inertia\Response;
 use Spatie\Permission\Models\Permission;
@@ -15,6 +16,18 @@ use Spatie\Permission\PermissionRegistrar;
 
 class RoleController extends Controller
 {
+    /**
+     * Izin tata kelola substantif & darurat yang dikunci secara arsitektural
+     * (tidak boleh disuntikkan oleh Admin Teknis melalui matriks role).
+     *
+     * @var array<int, string>
+     */
+    public const RESTRICTED_GOVERNANCE_PERMISSIONS = [
+        'verify_staff_changes',
+        'approve_staff_changes',
+        'break_glass_emis_import',
+    ];
+
     /**
      * Label dan deskripsi resmi untuk ke-7 role madrasah.
      *
@@ -70,20 +83,46 @@ class RoleController extends Controller
                     'edit_students' => 'Ubah Biodata Siswa',
                     'delete_students' => 'Hapus Data Siswa',
                     'export_students' => 'Ekspor Data Siswa (Excel/PDF)',
+                    'view_student_documents' => 'Lihat Dokumen Identitas Siswa',
                     'manage_mutations' => 'Kelola Mutasi Masuk/Keluar',
+                    'view_mutation_documents' => 'Lihat Dokumen Pendukung Mutasi',
                     'manage_placements' => 'Kelola Penempatan Rombel',
                     'manage_promotions' => 'Kelola Kenaikan Kelas & Kelulusan',
                     'manage_bk' => 'Kelola Catatan BK & Kedisiplinan',
                 ],
             ],
             'staff' => [
-                'label' => 'Kepegawaian (GTK)',
+                'label' => 'Kepegawaian (GTK) & Organisasi',
                 'permissions' => [
                     'view_staff' => 'Lihat Daftar & Profil GTK',
                     'create_staff' => 'Tambah Data GTK',
-                    'edit_staff' => 'Ubah Profil & Arsip Dokumen GTK',
+                    'edit_staff' => 'Ubah Status Aktif & Arsip Dokumen GTK',
                     'delete_staff' => 'Hapus Data GTK',
                     'validate_tpg' => 'Validasi Kelayakan TPG',
+                    'manage_organization' => 'Kelola Struktur Organisasi & Penugasan',
+                ],
+            ],
+            'governance_archives' => [
+                'label' => 'Tata Kelola, Arsip, Rapat, Program, & PKKM',
+                'permissions' => [
+                    'manage_archives' => 'Kelola Arsip Digital & Kategori',
+                    'delete_archives' => 'Hapus Arsip Digital',
+                    'view_meetings' => 'Lihat Jadwal & Notulen Rapat Dinas',
+                    'manage_meetings' => 'Jadwalkan Rapat & Susun Notulen',
+                    'approve_meeting_minutes' => 'Sahkan Notulen Rapat Dinas',
+                    'view_programs' => 'Lihat Program Kerja Madrasah',
+                    'create_programs' => 'Ajukan Program Kerja Baru',
+                    'manage_programs' => 'Kelola Pelaksanaan Program Kerja',
+                    'verify_programs' => 'Verifikasi Pengajuan Program Kerja',
+                    'approve_programs' => 'Setujui Program Kerja Madrasah',
+                    'view_pkkm' => 'Lihat Instrumen & Bukti PKKM',
+                    'manage_pkkm' => 'Kelola Instrumen PKKM',
+                    'assess_pkkm' => 'Isi Penilaian Mandiri & Bukti PKKM',
+                    'review_pkkm' => 'Tinjau Bukti Penilaian PKKM',
+                    'finalize_pkkm' => 'Finalisasi Hasil PKKM',
+                    'view_all_announcements' => 'Lihat Seluruh Pengumuman Internal',
+                    'manage_announcements' => 'Buat & Ubah Pengumuman',
+                    'delete_announcements' => 'Nonaktifkan / Hapus Pengumuman',
                 ],
             ],
             'academic' => [
@@ -103,6 +142,7 @@ class RoleController extends Controller
                 'permissions' => [
                     'view_ppdb' => 'Lihat Data PPDB',
                     'manage_ppdb' => 'Kelola Periode & Seleksi PPDB',
+                    'view_ppdb_documents' => 'Lihat Dokumen Pendaftar PPDB',
                     'view_letters' => 'Lihat Arsip Persuratan',
                     'manage_letters' => 'Buat & Kelola Surat',
                     'print_documents' => 'Cetak Format Administrasi Kelas',
@@ -165,7 +205,33 @@ class RoleController extends Controller
         ]);
 
         $beforePermissions = $role->permissions()->pluck('name')->sort()->values()->all();
-        $newPermissions = collect($validated['permissions'])->unique()->sort()->values()->all();
+        $requestedPermissions = collect($validated['permissions'])->unique()->values()->all();
+
+        $existingRestricted = array_values(array_intersect(
+            $beforePermissions,
+            self::RESTRICTED_GOVERNANCE_PERMISSIONS
+        ));
+        $newlyInjectedRestricted = array_values(array_diff(
+            array_intersect($requestedPermissions, self::RESTRICTED_GOVERNANCE_PERMISSIONS),
+            $existingRestricted
+        ));
+
+        if ($newlyInjectedRestricted !== []) {
+            throw ValidationException::withMessages([
+                'permissions' => 'Izin tata kelola substantif atau darurat ('
+                    .implode(', ', $newlyInjectedRestricted)
+                    .') dikunci secara arsitektural dan tidak dapat diberikan melalui matriks Admin Teknis.',
+            ]);
+        }
+
+        // Pertahankan izin substantif bawaan pejabat (mis. Kaur TU / Kepala Madrasah) agar tidak terhapus dari UI
+        $newPermissions = collect($requestedPermissions)
+            ->diff(self::RESTRICTED_GOVERNANCE_PERMISSIONS)
+            ->merge($existingRestricted)
+            ->unique()
+            ->sort()
+            ->values()
+            ->all();
 
         $role->syncPermissions($newPermissions);
         app()[PermissionRegistrar::class]->forgetCachedPermissions();

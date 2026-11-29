@@ -32,8 +32,8 @@ class FormCetakController extends Controller
         return Inertia::render('Students/FormCetak', [
             'activeYear' => $activeYear,
             'rombels' => $rombels,
-            'madrasahName' => Setting::get('madrasah_name', env('MADRASAH_NAME', 'MTs Negeri Contoh')),
-            'madrasahAddress' => Setting::get('school_address', env('MADRASAH_ADDRESS', '')),
+            'madrasahName' => Setting::get('madrasah_name', config('app.madrasah_name', 'MTs Negeri Contoh')),
+            'madrasahAddress' => Setting::get('school_address', config('app.madrasah_address', '')),
         ]);
     }
 

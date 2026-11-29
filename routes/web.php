@@ -42,6 +42,7 @@ use App\Http\Controllers\UserController;
 use App\Http\Controllers\VerifyController;
 use App\Http\Controllers\WebhookSubscriptionController;
 use App\Models\IntegrationToken;
+use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Route;
 use Inertia\Inertia;
 
@@ -52,12 +53,14 @@ use Inertia\Inertia;
 */
 
 // ── Verifikasi Dokumen Publik via QR (tanpa login) ────────────────────
-Route::get('/v/{token}', [VerifyController::class, 'show'])
-    ->where('token', '[A-Za-z0-9]+')
-    ->name('verify.show');
-Route::get('/v/{token}/qr', [VerifyController::class, 'qr'])
-    ->where('token', '[A-Za-z0-9]+')
-    ->name('verify.qr');
+Route::middleware('throttle:60,1')->group(function () {
+    Route::get('/v/{token}', [VerifyController::class, 'show'])
+        ->where('token', '[A-Za-z0-9]+')
+        ->name('verify.show');
+    Route::get('/v/{token}/qr', [VerifyController::class, 'qr'])
+        ->where('token', '[A-Za-z0-9]+')
+        ->name('verify.qr');
+});
 
 // ── PPDB Publik (Guest Only) ───────────────────────────────────────────
 Route::middleware(['guest', 'throttle:10,1'])->group(function () {
@@ -255,8 +258,12 @@ Route::middleware('auth')->group(function () {
             Route::get('/', [StudentController::class, 'index'])->name('index');
             Route::get('/seat-layout', [StudentController::class, 'seatLayout'])->name('seat-layout');
             Route::get('/print-exam-cards', [StudentController::class, 'printExamCards'])->name('print-exam-cards');
-            Route::get('/generate-nism', [StudentController::class, 'generateNismView'])->name('generate-nism-view');
-            Route::post('/generate-nism', [StudentController::class, 'generateNism'])->name('generate-nism');
+            Route::get('/generate-nism', [StudentController::class, 'generateNismView'])
+                ->middleware('permission:edit_students')
+                ->name('generate-nism-view');
+            Route::post('/generate-nism', [StudentController::class, 'generateNism'])
+                ->middleware('permission:edit_students')
+                ->name('generate-nism');
             Route::get('/{student}/edit', [StudentController::class, 'edit'])->name('edit');
             Route::put('/{student}', [StudentController::class, 'update'])->name('update');
             Route::post('/{student}/photo', [StudentController::class, 'uploadPhoto'])->name('photo.upload');
@@ -270,30 +277,48 @@ Route::middleware('auth')->group(function () {
                 ->middleware('permission:edit_students')
                 ->name('documents.upload');
         });
-        Route::get('/export-students', [StudentController::class, 'exportData'])->name('students.export');
-        Route::get('/export-students/pdf', [StudentController::class, 'exportPdf'])->name('students.export-pdf');
+        Route::get('/export-students', [StudentController::class, 'exportData'])
+            ->middleware('permission:export_students')
+            ->name('students.export');
+        Route::get('/export-students/pdf', [StudentController::class, 'exportPdf'])
+            ->middleware('permission:export_students')
+            ->name('students.export-pdf');
 
         // Mutasi
         Route::get('/siswa/mutasi', [MutationController::class, 'index'])->name('mutations.index');
-        Route::post('/siswa/mutasi', [MutationController::class, 'store'])->name('mutations.store');
-        Route::put('/siswa/mutasi/{mutation}', [MutationController::class, 'update'])->name('mutations.update');
-        Route::delete('/siswa/mutasi/{mutation}', [MutationController::class, 'destroy'])->name('mutations.destroy');
+        Route::post('/siswa/mutasi', [MutationController::class, 'store'])
+            ->middleware('permission:manage_mutations')
+            ->name('mutations.store');
+        Route::put('/siswa/mutasi/{mutation}', [MutationController::class, 'update'])
+            ->middleware('permission:manage_mutations')
+            ->name('mutations.update');
+        Route::delete('/siswa/mutasi/{mutation}', [MutationController::class, 'destroy'])
+            ->middleware('permission:manage_mutations')
+            ->name('mutations.destroy');
         Route::post('/siswa/mutasi/{mutation}/upload', [MutationController::class, 'uploadDocument'])
             ->middleware('permission:manage_mutations')
             ->name('mutations.upload');
-        Route::post('/siswa/mutasi/sync', [MutationController::class, 'sync'])->name('mutations.sync');
+        Route::post('/siswa/mutasi/sync', [MutationController::class, 'sync'])
+            ->middleware('permission:sync_emis')
+            ->name('mutations.sync');
         Route::get('/siswa/mutasi/progress', [MutationController::class, 'progress'])->name('mutations.progress');
 
         // Penempatan & Kenaikan Kelas
         Route::prefix('siswa/penempatan')->name('students.placement.')->group(function () {
             Route::get('/', [StudentController::class, 'placement'])->name('index');
-            Route::post('/assign', [StudentController::class, 'assignRombel'])->name('assign');
+            Route::post('/assign', [StudentController::class, 'assignRombel'])
+                ->middleware('permission:manage_placements')
+                ->name('assign');
         });
         Route::prefix('siswa/kenaikan-kelas')->name('promotions.')->group(function () {
             Route::get('/', [PromotionController::class, 'index'])->name('index');
             Route::get('/students', [PromotionController::class, 'getStudents'])->name('students');
-            Route::post('/promote', [PromotionController::class, 'promote'])->name('promote');
-            Route::post('/graduate', [PromotionController::class, 'graduate'])->name('graduate');
+            Route::post('/promote', [PromotionController::class, 'promote'])
+                ->middleware('permission:manage_promotions')
+                ->name('promote');
+            Route::post('/graduate', [PromotionController::class, 'graduate'])
+                ->middleware('permission:manage_promotions')
+                ->name('graduate');
         });
 
         // Form Cetak
@@ -306,19 +331,21 @@ Route::middleware('auth')->group(function () {
         Route::redirect('/siswa/ppdb', '/ppdb');
         Route::prefix('ppdb')->name('ppdb.')->group(function () {
             Route::get('/', [PpdbController::class, 'index'])->name('index');
-            Route::post('/periods', [PpdbController::class, 'storePeriod'])->name('periods.store');
-            Route::put('/periods/{period}/toggle-active', [PpdbController::class, 'togglePeriodActive'])->name('periods.toggle-active');
             Route::get('/registrations', [PpdbController::class, 'registrations'])->name('registrations');
-            Route::post('/registrations/{registration}/scan', [PpdbController::class, 'scanDocument'])
-                ->middleware('permission:manage_ppdb')
-                ->name('registrations.scan');
-            Route::get('/registrations/create', [PpdbController::class, 'create'])->name('create');
-            Route::post('/registrations', [PpdbController::class, 'storeRegistration'])->name('store');
+
+            Route::middleware('permission:manage_ppdb')->group(function () {
+                Route::post('/periods', [PpdbController::class, 'storePeriod'])->name('periods.store');
+                Route::put('/periods/{period}/toggle-active', [PpdbController::class, 'togglePeriodActive'])->name('periods.toggle-active');
+                Route::post('/registrations/{registration}/scan', [PpdbController::class, 'scanDocument'])->name('registrations.scan');
+                Route::get('/registrations/create', [PpdbController::class, 'create'])->name('create');
+                Route::post('/registrations', [PpdbController::class, 'storeRegistration'])->name('store');
+                Route::get('/registrations/{registration}/edit', [PpdbController::class, 'edit'])->name('edit');
+                Route::put('/registrations/{registration}', [PpdbController::class, 'updateRegistration'])->name('update');
+                Route::delete('/registrations/{registration}', [PpdbController::class, 'destroyRegistration'])->name('destroy');
+                Route::put('/registrations/{registration}/status', [PpdbController::class, 'updateStatus'])->name('update-status');
+            });
+
             Route::get('/registrations/{registration}', [PpdbController::class, 'show'])->name('show');
-            Route::get('/registrations/{registration}/edit', [PpdbController::class, 'edit'])->name('edit');
-            Route::put('/registrations/{registration}', [PpdbController::class, 'updateRegistration'])->name('update');
-            Route::delete('/registrations/{registration}', [PpdbController::class, 'destroyRegistration'])->name('destroy');
-            Route::put('/registrations/{registration}/status', [PpdbController::class, 'updateStatus'])->name('update-status');
         });
 
         // GTK (StaffController kanonik)
@@ -368,26 +395,36 @@ Route::middleware('auth')->group(function () {
         // Persuratan
         Route::prefix('persuratan')->name('persuratan.')->group(function () {
             Route::get('/', [LetterController::class, 'index'])->name('index');
-            Route::get('/create', [LetterController::class, 'create'])->name('create');
-            Route::post('/', [LetterController::class, 'store'])->name('store');
+            Route::middleware('permission:manage_letters')->group(function () {
+                Route::get('/create', [LetterController::class, 'create'])->name('create');
+                Route::post('/', [LetterController::class, 'store'])->name('store');
+                Route::get('/{letter}/edit', [LetterController::class, 'edit'])->name('edit');
+                Route::put('/{letter}', [LetterController::class, 'update'])->name('update');
+                Route::delete('/{letter}', [LetterController::class, 'destroy'])->name('destroy');
+            });
             Route::get('/{letter}', [LetterController::class, 'show'])->name('show');
-            Route::get('/{letter}/edit', [LetterController::class, 'edit'])->name('edit');
-            Route::put('/{letter}', [LetterController::class, 'update'])->name('update');
-            Route::delete('/{letter}', [LetterController::class, 'destroy'])->name('destroy');
         });
 
         // Integrasi EMIS
-        Route::get('/emis/siswa', fn () => Inertia::render('Emis/Siswa', [
-            'integrationTokens' => IntegrationToken::where('purpose', IntegrationToken::PURPOSE_EMIS_SISWA)
-                ->orderByDesc('created_at')
-                ->get()
-                ->append('masked_token'),
+        Route::get('/emis/siswa', fn (Request $request) => Inertia::render('Emis/Siswa', [
+            'integrationTokens' => $request->user()?->can('sync_emis')
+                ? IntegrationToken::where('purpose', IntegrationToken::PURPOSE_EMIS_SISWA)
+                    ->orderByDesc('created_at')
+                    ->get()
+                    ->append('masked_token')
+                : [],
         ]))->name('emis.siswa');
         Route::get('/emis/gtk', [EmisGtkController::class, 'index'])->name('emis.gtk');
-        Route::post('/emis/gtk/sync', [EmisGtkController::class, 'sync'])->name('emis.gtk.sync');
+        Route::post('/emis/gtk/sync', [EmisGtkController::class, 'sync'])
+            ->middleware('permission:sync_emis')
+            ->name('emis.gtk.sync');
         Route::get('/emis/gtk/sync-status', [EmisGtkController::class, 'syncStatus'])->name('emis.gtk.sync-status');
-        Route::post('/emis/tokens', [IntegrationTokenController::class, 'store'])->name('emis.tokens.store');
-        Route::post('/emis/tokens/{integrationToken}/revoke', [IntegrationTokenController::class, 'revoke'])->name('emis.tokens.revoke');
+        Route::post('/emis/tokens', [IntegrationTokenController::class, 'store'])
+            ->middleware('permission:sync_emis')
+            ->name('emis.tokens.store');
+        Route::post('/emis/tokens/{integrationToken}/revoke', [IntegrationTokenController::class, 'revoke'])
+            ->middleware('permission:sync_emis')
+            ->name('emis.tokens.revoke');
 
         // Leger Nilai
         Route::get('/kelas/leger', [LegerController::class, 'index'])->name('leger.index');
@@ -408,20 +445,24 @@ Route::middleware('auth')->group(function () {
             Route::delete('/classes/{schoolClass}', [SchoolClassController::class, 'destroy'])->name('classes.destroy');
 
             Route::get('/academic-years', [AcademicYearController::class, 'index'])->name('academic-years.index');
-            Route::post('/academic-years', [AcademicYearController::class, 'store'])->name('academic-years.store');
-            Route::put('/academic-years/{academicYear}', [AcademicYearController::class, 'update'])->name('academic-years.update');
-            Route::post('/academic-years/{academicYear}/set-active', [AcademicYearController::class, 'setActive'])->name('academic-years.set-active');
-            Route::post('/academic-years/{academicYear}/toggle-lock', [AcademicYearController::class, 'toggleLock'])->name('academic-years.toggle-lock');
-            Route::delete('/academic-years/{academicYear}', [AcademicYearController::class, 'destroy'])->name('academic-years.destroy');
+            Route::middleware('permission:manage_academic_years')->group(function () {
+                Route::post('/academic-years', [AcademicYearController::class, 'store'])->name('academic-years.store');
+                Route::put('/academic-years/{academicYear}', [AcademicYearController::class, 'update'])->name('academic-years.update');
+                Route::post('/academic-years/{academicYear}/set-active', [AcademicYearController::class, 'setActive'])->name('academic-years.set-active');
+                Route::post('/academic-years/{academicYear}/toggle-lock', [AcademicYearController::class, 'toggleLock'])->name('academic-years.toggle-lock');
+                Route::delete('/academic-years/{academicYear}', [AcademicYearController::class, 'destroy'])->name('academic-years.destroy');
+            });
         });
 
         // Rombel
         Route::prefix('rombel')->name('rombel.')->group(function () {
             Route::get('/', [RombelController::class, 'index'])->name('index');
-            Route::post('/', [RombelController::class, 'store'])->name('store');
             Route::get('/{rombel}', [RombelController::class, 'show'])->name('show');
-            Route::put('/{rombel}', [RombelController::class, 'update'])->name('update');
-            Route::delete('/{rombel}', [RombelController::class, 'destroy'])->name('destroy');
+            Route::middleware('permission:manage_rombels')->group(function () {
+                Route::post('/', [RombelController::class, 'store'])->name('store');
+                Route::put('/{rombel}', [RombelController::class, 'update'])->name('update');
+                Route::delete('/{rombel}', [RombelController::class, 'destroy'])->name('destroy');
+            });
         });
 
         // Format Cetak

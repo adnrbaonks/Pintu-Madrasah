@@ -85,7 +85,7 @@ class StaffSelfController extends Controller
             'uploaded_by' => $user->id,
         ]);
 
-        if (env('GOOGLE_DRIVE_FOLDER_ID') || env('GDRIVE_FOLDER_ID')) {
+        if (filled(config('services.google_drive.folder_id'))) {
             $document->update(['status' => 'pending']);
             UploadToGoogleDriveJob::dispatch('staff_document', $document->id);
         }

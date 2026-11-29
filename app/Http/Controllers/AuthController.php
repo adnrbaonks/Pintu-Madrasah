@@ -18,7 +18,7 @@ class AuthController extends Controller
     {
         return Inertia::render('Auth/Login', [
             'appName' => config('app.app_name', 'PINTU MADRASAH'),
-            'madrasahName' => Setting::get('madrasah_name', env('MADRASAH_NAME', 'MTs Negeri')),
+            'madrasahName' => Setting::get('madrasah_name', config('app.madrasah_name', 'MTs Negeri')),
             'madrasahPhoto' => Setting::get('madrasah_photo'),
         ]);
     }

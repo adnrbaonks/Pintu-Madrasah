@@ -22,29 +22,35 @@ class GoogleDriveService
         $this->client = new Google_Client;
 
         // ── Prioritas 1: Service Account (sesuai blueprint + .env.example) ──
-        $saJson = env('GOOGLE_SERVICE_ACCOUNT_JSON');
-        if ($saJson && file_exists($saJson)) {
+        $saJson = config('services.google_drive.service_account_json');
+        if (is_string($saJson) && $saJson !== '' && file_exists($saJson)) {
             $this->client->setAuthConfig($saJson);
             $this->client->addScope(Google_Service_Drive::DRIVE_FILE);
         } else {
             // ── Fallback: OAuth refresh-token (legacy GDRIVE_*) ──
-            if (env('GDRIVE_CLIENT_ID')) {
-                $this->client->setClientId(env('GDRIVE_CLIENT_ID'));
+            $clientId = config('services.google_drive.client_id');
+            $clientSecret = config('services.google_drive.client_secret');
+            $refreshToken = config('services.google_drive.refresh_token');
+
+            if (is_string($clientId) && $clientId !== '') {
+                $this->client->setClientId($clientId);
             }
-            if (env('GDRIVE_CLIENT_SECRET')) {
-                $this->client->setClientSecret(env('GDRIVE_CLIENT_SECRET'));
+            if (is_string($clientSecret) && $clientSecret !== '') {
+                $this->client->setClientSecret($clientSecret);
             }
-            if (env('GDRIVE_REFRESH_TOKEN')) {
-                $this->client->refreshToken(env('GDRIVE_REFRESH_TOKEN'));
+            if (is_string($refreshToken) && $refreshToken !== '') {
+                $this->client->refreshToken($refreshToken);
             }
         }
 
         $this->service = new Google_Service_Drive($this->client);
-        $this->folderId = env('GOOGLE_DRIVE_FOLDER_ID') ?: env('GDRIVE_FOLDER_ID');
+        $folderId = config('services.google_drive.folder_id');
+        $this->folderId = is_string($folderId) && $folderId !== '' ? $folderId : null;
     }
 
     /**
      * Upload a file to Google Drive and return the file ID and Web View Link.
+     * File tetap privat pada folder/service account secara default (tidak pernah dibagikan ke 'anyone').
      */
     public function uploadFile(string $filePath, string $mimeType, string $originalName, ?string $folderId = null): ?array
     {
@@ -69,13 +75,7 @@ class GoogleDriveService
                 ]
             );
 
-            // Set file permissions to 'anyone with link can view'
-            $permission = new \Google_Service_Drive_Permission;
-            $permission->setType('anyone');
-            $permission->setRole('reader');
-            $this->service->permissions->create($result->getId(), $permission);
-
-            Log::info('[GDRIVE] File uploaded successfully', ['file_id' => $result->getId()]);
+            Log::info('[GDRIVE] File uploaded successfully (private ACL)', ['file_id' => $result->getId()]);
 
             return [
                 'gdrive_file_id' => $result->getId(),

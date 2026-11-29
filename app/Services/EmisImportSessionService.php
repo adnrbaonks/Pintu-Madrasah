@@ -995,7 +995,7 @@ class EmisImportSessionService
     /**
      * Sanitasi pesan error agar tidak pernah menyimpan SQL bindings atau deretan angka identitas PII.
      */
-    private function sanitizeFailureReason(Throwable $e): string
+    public function sanitizeFailureReason(Throwable $e): string
     {
         if ($e instanceof QueryException || $e instanceof PDOException) {
             $sqlState = $e->errorInfo[0] ?? (is_scalar($e->getCode()) ? (string) $e->getCode() : 'UNKNOWN');

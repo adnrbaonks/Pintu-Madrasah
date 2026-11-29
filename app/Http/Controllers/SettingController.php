@@ -12,15 +12,15 @@ class SettingController extends Controller
     public function index()
     {
         $settings = [
-            'madrasah_name' => Setting::get('madrasah_name', env('MADRASAH_NAME', 'MTs Negeri Contoh')),
+            'madrasah_name' => Setting::get('madrasah_name', config('app.madrasah_name', 'MTs Negeri Contoh')),
             'nsm' => Setting::get('nsm', ''),
             'npsn' => Setting::get('npsn', ''),
             'headmaster_name' => Setting::get('headmaster_name', ''),
             'headmaster_nip' => Setting::get('headmaster_nip', ''),
             'school_address' => Setting::get('school_address', ''),
             'madrasah_photo' => Setting::get('madrasah_photo', null),
-            'has_gemini_api_key' => filled(Setting::get('gemini_api_key', env('GEMINI_API_KEY', ''))),
-            'has_api_key' => filled(Setting::get('api_key', env('API_GATEWAY_KEY', ''))),
+            'has_gemini_api_key' => filled(Setting::get('gemini_api_key', config('services.gemini.api_key', ''))),
+            'has_api_key' => filled(Setting::get('api_key', config('services.api_gateway.legacy_env_key', ''))),
         ];
 
         $academicYears = AcademicYear::orderBy('year', 'desc')->orderBy('semester', 'desc')->get();

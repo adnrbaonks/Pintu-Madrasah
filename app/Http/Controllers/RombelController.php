@@ -72,6 +72,7 @@ class RombelController extends Controller
 
         $studentsPaginated = StudentAcademicCohort::with('student:id,name,nisn,gender,birth_date,status')
             ->where('rombel_id', $rombel->id)
+            ->whereHas('student')
             ->paginate(20)->withQueryString();
 
         $studentsPaginated->getCollection()->transform(fn ($c) => [
@@ -86,6 +87,7 @@ class RombelController extends Controller
         // Hitung total L/P dari semua cohort (bukan hanya halaman ini)
         $genderStats = StudentAcademicCohort::with('student:id,gender')
             ->where('rombel_id', $rombel->id)
+            ->whereHas('student')
             ->get()
             ->groupBy(fn ($c) => $c->student?->gender);
 
@@ -109,9 +111,9 @@ class RombelController extends Controller
     {
         $request->validate([
             'name' => 'required|string|max:100',
-            'academic_year_id' => 'required|uuid',
-            'class_id' => 'required|uuid',
-            'homeroom_teacher_id' => 'nullable|uuid',
+            'academic_year_id' => 'required|uuid|exists:academic_years,id',
+            'class_id' => 'required|uuid|exists:classes,id',
+            'homeroom_teacher_id' => 'nullable|uuid|exists:staff,id',
         ]);
 
         Rombel::create($request->only(['name', 'academic_year_id', 'class_id', 'homeroom_teacher_id']));
@@ -123,7 +125,7 @@ class RombelController extends Controller
     {
         $request->validate([
             'name' => 'required|string|max:100',
-            'homeroom_teacher_id' => 'nullable|uuid',
+            'homeroom_teacher_id' => 'nullable|uuid|exists:staff,id',
         ]);
 
         $rombel->update($request->only(['name', 'homeroom_teacher_id']));

@@ -187,15 +187,15 @@ class PpdbController extends Controller
                 'activePeriod' => null,
                 'periods' => PpdbPeriod::orderByDesc('open_date')->get(),
                 'closed' => true,
-                'madrasahName' => Setting::get('madrasah_name', env('MADRASAH_NAME', 'MTs')),
-                'madrasahAddress' => Setting::get('school_address', env('MADRASAH_ADDRESS', '')),
+                'madrasahName' => Setting::get('madrasah_name', config('app.madrasah_name', 'MTs')),
+                'madrasahAddress' => Setting::get('school_address', config('app.madrasah_address', '')),
             ]);
         }
 
         return Inertia::render('Ppdb/PublicForm', [
             'activePeriod' => $activePeriod,
-            'madrasahName' => Setting::get('madrasah_name', env('MADRASAH_NAME', 'MTs')),
-            'madrasahAddress' => Setting::get('school_address', env('MADRASAH_ADDRESS', '')),
+            'madrasahName' => Setting::get('madrasah_name', config('app.madrasah_name', 'MTs')),
+            'madrasahAddress' => Setting::get('school_address', config('app.madrasah_address', '')),
         ]);
     }
 
@@ -249,7 +249,7 @@ class PpdbController extends Controller
         return Inertia::render('Ppdb/PublicSuccess', [
             'registrationNumber' => $registration->registration_number,
             'name' => $registration->name,
-            'madrasahName' => Setting::get('madrasah_name', env('MADRASAH_NAME', 'MTs')),
+            'madrasahName' => Setting::get('madrasah_name', config('app.madrasah_name', 'MTs')),
         ]);
     }
 
@@ -514,21 +514,8 @@ class PpdbController extends Controller
         // 5. Dispatch background job untuk upload ke GDrive
         UploadToGoogleDriveJob::dispatch('ppdb', $document->id);
 
-        // 5. Update Registration Data
-        $updateData = [];
-        $fillable = [
-            'name', 'nisn', 'nik', 'gender', 'birth_place', 'birth_date', 'religion',
-            'address', 'rt', 'rw', 'village', 'district', 'regency', 'postal_code',
-            'prev_school_name', 'father_name', 'father_nik', 'father_job', 'father_income',
-            'mother_name', 'mother_nik', 'mother_job', 'mother_income',
-            'guardian_name', 'guardian_nik', 'guardian_job',
-        ];
-
-        foreach ($fillable as $field) {
-            if (isset($extractedData[$field])) {
-                $updateData[$field] = $extractedData[$field];
-            }
-        }
+        // 5. Update Registration Data (hanya field AI yang lolos sanitasi tipe/panjang)
+        $updateData = $this->sanitizeExtractedPpdbData(is_array($extractedData) ? $extractedData : [], $registration);
 
         if (isset($updateData['name'])) {
             $updateData['name'] = mb_strtoupper($updateData['name'], 'UTF-8');
@@ -539,5 +526,80 @@ class PpdbController extends Controller
         $registration->update($updateData);
 
         return back()->with('success', 'Dokumen berhasil dipindai dan biodata telah diperbarui secara otomatis.');
+    }
+
+    /**
+     * @param  array<string, mixed>  $extractedData
+     * @return array<string, string>
+     */
+    private function sanitizeExtractedPpdbData(array $extractedData, PpdbRegistration $registration): array
+    {
+        $maxLengths = [
+            'name' => 255,
+            'nisn' => 20,
+            'nik' => 20,
+            'birth_place' => 255,
+            'religion' => 50,
+            'address' => 1000,
+            'rt' => 10,
+            'rw' => 10,
+            'village' => 100,
+            'district' => 100,
+            'regency' => 100,
+            'postal_code' => 10,
+            'prev_school_name' => 255,
+            'father_name' => 255,
+            'father_nik' => 20,
+            'father_job' => 100,
+            'father_income' => 100,
+            'mother_name' => 255,
+            'mother_nik' => 20,
+            'mother_job' => 100,
+            'mother_income' => 100,
+            'guardian_name' => 255,
+            'guardian_nik' => 20,
+            'guardian_job' => 100,
+        ];
+
+        $clean = [];
+
+        foreach ($maxLengths as $field => $maxLen) {
+            if (! isset($extractedData[$field]) || ! is_scalar($extractedData[$field])) {
+                continue;
+            }
+            $val = trim((string) $extractedData[$field]);
+            if ($val === '' || in_array(strtolower($val), ['null', 'unknown', '-'], true)) {
+                continue;
+            }
+            if ($field === 'nisn') {
+                $duplicate = PpdbRegistration::where('ppdb_period_id', $registration->ppdb_period_id)
+                    ->where('nisn', $val)
+                    ->where('id', '!=', $registration->id)
+                    ->exists();
+                if ($duplicate) {
+                    continue;
+                }
+            }
+            $clean[$field] = mb_substr($val, 0, $maxLen);
+        }
+
+        if (isset($extractedData['gender']) && is_scalar($extractedData['gender'])) {
+            $gender = strtoupper(trim((string) $extractedData['gender']));
+            if (in_array($gender, ['L', 'P'], true)) {
+                $clean['gender'] = $gender;
+            }
+        }
+
+        if (isset($extractedData['birth_date']) && is_scalar($extractedData['birth_date'])) {
+            $date = trim((string) $extractedData['birth_date']);
+            if (preg_match('/^\d{4}-\d{2}-\d{2}$/', $date)) {
+                [$y, $m, $d] = array_map('intval', explode('-', $date));
+                if (checkdate($m, $d, $y)) {
+                    $clean['birth_date'] = $date;
+                }
+            }
+        }
+
+        return $clean;
     }
 }

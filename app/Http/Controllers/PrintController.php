@@ -7,6 +7,7 @@ use App\Models\Rombel;
 use App\Models\Setting;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
+use Illuminate\Support\Collection;
 use Inertia\Inertia;
 
 class PrintController extends Controller
@@ -48,6 +49,7 @@ class PrintController extends Controller
             ->findOrFail($request->rombel_id);
 
         $cohorts = $rombel->cohorts()
+            ->whereHas('student')
             ->with('student')
             ->orderBy('attendance_number')
             ->get();
@@ -67,7 +69,7 @@ class PrintController extends Controller
             'mother_name' => $c->student->mother_name ?? '-',
         ]);
 
-        $settings = Setting::all()->pluck('value', 'key');
+        $settings = $this->publicPrintSettings();
 
         return Inertia::render('Print/DaftarSiswa', [
             'rombel' => [
@@ -93,6 +95,7 @@ class PrintController extends Controller
             ->findOrFail($request->rombel_id);
 
         $cohorts = $rombel->cohorts()
+            ->whereHas('student')
             ->with('student')
             ->orderBy('attendance_number')
             ->get();
@@ -105,7 +108,7 @@ class PrintController extends Controller
             'gender' => $c->student->gender === 'L' ? 'L' : 'P',
         ]);
 
-        $settings = Setting::all()->pluck('value', 'key');
+        $settings = $this->publicPrintSettings();
 
         return Inertia::render('Print/DaftarKelas', [
             'rombel' => [
@@ -134,6 +137,7 @@ class PrintController extends Controller
             ->findOrFail($request->rombel_id);
 
         $cohorts = $rombel->cohorts()
+            ->whereHas('student')
             ->with('student')
             ->orderBy('attendance_number')
             ->get();
@@ -150,7 +154,7 @@ class PrintController extends Controller
         $months = ['', 'Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni',
             'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember'];
 
-        $settings = Setting::all()->pluck('value', 'key');
+        $settings = $this->publicPrintSettings();
 
         return Inertia::render('Print/AbsenHarian', [
             'rombel' => [
@@ -166,5 +170,15 @@ class PrintController extends Controller
             'daysInMonth' => $daysInMonth,
             'settings' => $settings,
         ]);
+    }
+
+    /**
+     * @return Collection<string, string|null>
+     */
+    private function publicPrintSettings(): Collection
+    {
+        return Setting::query()
+            ->whereNotIn('key', Setting::SECRET_KEYS)
+            ->pluck('value', 'key');
     }
 }

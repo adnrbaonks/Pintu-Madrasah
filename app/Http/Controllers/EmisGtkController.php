@@ -6,6 +6,7 @@ use App\Jobs\RunEmisGtkSyncJob;
 use App\Models\EmisGtkStaging;
 use App\Models\IntegrationToken;
 use App\Models\Setting;
+use App\Services\EmisPiiSanitizer;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
@@ -20,10 +21,16 @@ class EmisGtkController extends Controller
     /**
      * Halaman integrasi EMIS GTK.
      */
-    public function index(): Response
+    public function index(Request $request, EmisPiiSanitizer $pii): Response
     {
         $lastSync = Setting::get('emis_gtk_last_sync');
-        $stagings = EmisGtkStaging::orderBy('full_name_with_titles')->paginate(100);
+        $stagings = EmisGtkStaging::orderBy('full_name_with_titles')
+            ->paginate(100)
+            ->through(function (EmisGtkStaging $row) use ($pii): array {
+                $payload = collect($row->toArray())->except(['raw_data'])->all();
+
+                return $pii->sanitize($payload, EmisPiiSanitizer::LEVEL_OPERATOR);
+            });
         $hasSsoToken = filled(Setting::get('emis_sso_token'));
 
         $summary = [
@@ -35,15 +42,18 @@ class EmisGtkController extends Controller
             'has_sso' => $hasSsoToken,
         ];
 
-        $tokens = IntegrationToken::where('purpose', IntegrationToken::PURPOSE_EMIS_GTK)
-            ->orderByDesc('created_at')
-            ->get()
-            ->append('masked_token');
+        $tokens = $request->user()?->can('sync_emis')
+            ? IntegrationToken::where('purpose', IntegrationToken::PURPOSE_EMIS_GTK)
+                ->orderByDesc('created_at')
+                ->get()
+                ->append('masked_token')
+            : [];
 
         return Inertia::render('Emis/Gtk', [
             'stagings' => $stagings,
             'summary' => $summary,
             'integrationTokens' => $tokens,
+            'canSyncEmis' => (bool) $request->user()?->can('sync_emis'),
         ]);
     }
 
@@ -53,6 +63,8 @@ class EmisGtkController extends Controller
      */
     public function sync(Request $request): JsonResponse|RedirectResponse
     {
+        abort_unless($request->user()?->can('sync_emis'), 403, 'Anda tidak memiliki izin menjalankan sinkronisasi EMIS.');
+
         // Cek apakah sudah ada sync berjalan
         if (Cache::has(self::SYNC_CACHE_KEY.'.running')) {
             return response()->json([

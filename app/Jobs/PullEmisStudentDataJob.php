@@ -3,6 +3,7 @@
 namespace App\Jobs;
 
 use App\Models\EmisStaging;
+use App\Services\EmisImportSessionService;
 use App\Services\EmisService;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
@@ -82,6 +83,16 @@ class PullEmisStudentDataJob implements ShouldQueue
                 Log::info("[JOB] Halaman {$page}/".($lastPage ?? '?').": {$count} siswa ditarik");
                 $stats['pages']++;
 
+                if (Cache::pull('emis:sync:cancel')) {
+                    $progress([
+                        'status' => 'Penarikan data siswa dibatalkan oleh operator.',
+                        'progress' => 100,
+                        'stats' => $stats + ['expected_total' => $expectedTotal],
+                    ]);
+
+                    return;
+                }
+
                 foreach ($students as $emisStudent) {
                     try {
                         $parsed = $emis->parseEmisStudentRaw($emisStudent);
@@ -94,22 +105,42 @@ class PullEmisStudentDataJob implements ShouldQueue
                             $stats['skipped_no_nisn']++;
                         }
 
-                        EmisStaging::updateOrCreate(
-                            ['nisn' => $nisn],
-                            [
-                                'source' => 'emis_siswa',
-                                'nik' => $parsed['nik'],
-                                'name' => $parsed['full_name'],
-                                'gender' => $parsed['gender'],
-                                'rombel_name' => $parsed['rombel_name'],
-                                'raw_data' => $emisStudent,
-                                'status' => 'pending',
-                            ]
-                        );
+                        $isCommitted = EmisStaging::query()
+                            ->where('nisn', $nisn)
+                            ->where('status', 'committed')
+                            ->exists();
+
+                        if ($isCommitted) {
+                            continue;
+                        }
+
+                        $attributes = [
+                            'source' => 'emis_siswa',
+                            'nik' => $parsed['nik'],
+                            'name' => $parsed['full_name'],
+                            'gender' => $parsed['gender'],
+                            'rombel_name' => $parsed['rombel_name'],
+                            'raw_data' => $emisStudent,
+                            'status' => 'pending',
+                        ];
+
+                        $existing = EmisStaging::query()
+                            ->where('nisn', $nisn)
+                            ->where('status', '!=', 'committed')
+                            ->first();
+
+                        if ($existing !== null) {
+                            $existing->update($attributes);
+                        } else {
+                            EmisStaging::create(['nisn' => $nisn] + $attributes);
+                        }
                         $stats['total_pulled']++;
                     } catch (\Throwable $e) {
                         $stats['failed']++;
-                        Log::error('[JOB] Gagal simpan staging', ['error' => $e->getMessage()]);
+                        Log::error('[JOB] Gagal simpan staging', [
+                            'exception' => $e::class,
+                            'error' => app(EmisImportSessionService::class)->sanitizeFailureReason($e),
+                        ]);
                     }
                 }
 
@@ -156,9 +187,10 @@ class PullEmisStudentDataJob implements ShouldQueue
 
             Log::info('[JOB] Pull selesai', $done);
         } catch (\Throwable $e) {
-            Log::error('[JOB] Pull gagal', ['error' => $e->getMessage()]);
+            $safeReason = app(EmisImportSessionService::class)->sanitizeFailureReason($e);
+            Log::error('[JOB] Pull gagal', ['exception' => $e::class, 'error' => $safeReason]);
             $progress([
-                'status' => 'ERROR: '.$e->getMessage(),
+                'status' => 'ERROR: '.$safeReason,
                 'progress' => 100,
             ]);
             throw $e;

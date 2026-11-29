@@ -207,6 +207,13 @@ class LegerController extends Controller
             'nilai_sas' => 'nullable|numeric|between:0,100',
         ]);
 
+        $academicYear = AcademicYear::findOrFail($data['academic_year_id']);
+        if ($academicYear->is_locked) {
+            return response()->json([
+                'message' => 'Tahun ajaran ini sudah dikunci dan nilai tidak dapat diubah.',
+            ], 422);
+        }
+
         $grade = StudentGrade::updateOrCreate(
             [
                 'student_id' => $data['student_id'],
@@ -246,6 +253,11 @@ class LegerController extends Controller
             'threshold_c' => 'required|numeric|min:0|max:100',
             'notes' => 'nullable|string',
         ]);
+
+        $academicYear = AcademicYear::findOrFail($data['academic_year_id']);
+        if ($academicYear->is_locked) {
+            return back()->with('error', 'Tahun ajaran ini sudah dikunci dan formula penilaian tidak dapat diubah.');
+        }
 
         $totalWeight = $data['weight_p1'] + $data['weight_p2'] + $data['weight_sts'] + $data['weight_sas'];
         if (abs($totalWeight - 100.0) > 0.01) {
