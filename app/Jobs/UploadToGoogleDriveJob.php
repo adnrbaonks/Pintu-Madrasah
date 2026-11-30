@@ -225,9 +225,10 @@ class UploadToGoogleDriveJob implements ShouldQueue
     protected function resolveLockTtl(): int
     {
         $httpTimeout = max(15, (int) config('services.google_drive.http_timeout', 120));
+        $reconcileMaxSeconds = max(1, min(30, (int) config('services.google_drive.reconcile_max_total_seconds', 15)));
         $configuredTtl = (int) config('services.google_drive.lock_ttl', 240);
 
-        return max($configuredTtl, $httpTimeout + 60);
+        return max($configuredTtl, $httpTimeout + $reconcileMaxSeconds + 60);
     }
 
     protected function lockRepository()

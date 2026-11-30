@@ -134,3 +134,12 @@ GOOGLE_DRIVE_RECONCILE_MAX_ATTEMPTS=3
 GOOGLE_DRIVE_RECONCILE_INITIAL_DELAY_MS=500
 GOOGLE_DRIVE_RECONCILE_MAX_TOTAL_SECONDS=15
 ```
+
+---
+
+## 10. Pembaruan WP0.5.14.3.2 (Metadata Conflict & Hard Wall-Clock Timeout)
+
+- **Metadata Conflict (`metadata_conflict`, non-transient):** Kandidat yang memiliki `pintu_idempotency_key` cocok tetapi `pintu_doc_type` atau `pintu_doc_id` berbeda kini tidak lagi dilewati (`continue`) menuju `NOT_FOUND`, melainkan langsung mengembalikan `LOOKUP_ERROR` (`reason = 'metadata_conflict'`, `transient = false`) dan menghentikan upload (`0` HTTP POST).
+- **Hard Wall-Clock Deadline:** `reconcileAfterUploadFailure()` memakai monotonic clock (`hrtime`) dan membatasi `timeout` serta `connect_timeout` tiap HTTP lookup Guzzle melalui `withScopedHttpTimeout()` agar tidak pernah melebihi sisa waktu menuju deadline `GOOGLE_DRIVE_RECONCILE_MAX_TOTAL_SECONDS`.
+- **Sinkronisasi Lock TTL:** `UploadToGoogleDriveJob::resolveLockTtl()` menjaga batas bawah `max($configuredTtl, $httpTimeout + $reconcileMaxSeconds + 60)` (default `240`s).
+- **Verifikasi:** `tests/Feature/Wp051432GdriveIntegrityTimeoutTest.php` (10 skenario A1–A5, B1–B5).
