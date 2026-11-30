@@ -8,10 +8,13 @@ use App\Services\EmisReconciliationService;
 use App\Services\FileCompressionService;
 use App\Services\GeminiVerificationService;
 use Illuminate\Bus\Queueable;
+use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Queue\SerializesModels;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
 
@@ -41,9 +44,32 @@ class ProcessStudentDocumentJob implements ShouldQueue
         $student = Student::findOrFail($document->student_id);
         $fullPath = Storage::disk('local')->path($this->filePath);
 
+        if ($this->hasCompletedAiProcessing($document)) {
+            $dispatched = false;
+            if ($this->needsGoogleDriveDispatch($document)) {
+                $dispatched = $this->dispatchGoogleDriveUploadIfNeeded($document);
+            }
+
+            if (is_file($fullPath)) {
+                @unlink($fullPath);
+            }
+
+            Log::info('[JOB] Dokumen siswa sudah menyelesaikan fase AI sebelumnya; pemrosesan AI dilewati.', [
+                'document_id' => $document->id,
+                'student_id' => $student->id,
+                'status' => $document->fresh()?->status,
+                'gdrive_dispatched' => $dispatched,
+            ]);
+
+            return;
+        }
+
         if (! file_exists($fullPath)) {
             Log::error('[JOB] File tidak ditemukan', ['path' => $fullPath]);
-            $document->update(['status' => 'failed', 'ai_verification_result' => ['error' => 'File tidak ditemukan']]);
+            $document->update([
+                'status' => StudentDocument::STATUS_FAILED,
+                'ai_verification_result' => ['error' => 'File tidak ditemukan'],
+            ]);
 
             return;
         }
@@ -71,76 +97,116 @@ class ProcessStudentDocumentJob implements ShouldQueue
         $currentData = $student->only(['nik', 'nisn', 'name', 'birth_place', 'birth_date', 'mother_name', 'father_name', 'prev_school_name']);
         $aiResult = $gemini->verifyDocument($fullPath, $this->mimeType, $currentData);
 
-        $isVerified = false;
         if (! is_array($aiResult) || $aiResult === []) {
             throw new \RuntimeException('Gagal memproses dokumen dengan AI Gemini. Hasil kosong atau terjadi error API.');
         }
 
-        $updates = [];
-        $outboundChanges = [];
+        // 4. Terapkan pembaruan data siswa, antrean outbound EMIS, dan status dokumen secara atomik
+        $transactionResult = DB::transaction(function () use ($document, $student, $aiResult): array {
+            $lockedDocument = StudentDocument::query()
+                ->whereKey($document->id)
+                ->lockForUpdate()
+                ->firstOrFail();
 
-        // 4.1. Auto-fill data kosong dari hasil ekstraksi AI yang telah divalidasi tipe & keunikannya
-        $fillableFields = ['nik', 'nisn', 'birth_place', 'birth_date', 'mother_name', 'father_name', 'prev_school_name'];
-        foreach ($fillableFields as $field) {
-            if (! empty($student->$field)) {
-                continue;
-            }
-
-            $sanitizedValue = $this->sanitizeExtractedStudentField($field, $aiResult[$field] ?? null, (string) $student->id);
-            if ($sanitizedValue !== null) {
-                $updates[$field] = $sanitizedValue;
-                $outboundChanges[$field] = [
-                    'old_value' => null,
-                    'new_value' => $sanitizedValue,
+            if ($this->hasCompletedAiProcessing($lockedDocument)) {
+                return [
+                    'skipped' => true,
+                    'verified' => (bool) $lockedDocument->is_verified_ai,
+                    'fields_updated' => [],
                 ];
             }
-        }
 
-        // 4.2. Kunci otomatis jika match_score tinggi
-        if (isset($aiResult['match_score']) && is_numeric($aiResult['match_score']) && (float) $aiResult['match_score'] >= 80) {
-            $isVerified = true;
-            $updates['is_verified_by_ai'] = true;
-            $updates['is_locked'] = true;
-            Log::info('[JOB] Identitas siswa dikunci karena verifikasi AI tinggi', ['student_id' => $student->id]);
-        }
+            $lockedStudent = Student::query()
+                ->whereKey($student->id)
+                ->lockForUpdate()
+                ->firstOrFail();
 
-        if (! empty($updates)) {
-            $student->update($updates);
+            $isVerified = false;
+            $updates = [];
+            $outboundChanges = [];
+
+            // 4.1. Auto-fill data kosong dari hasil ekstraksi AI yang telah divalidasi tipe & keunikannya
+            $fillableFields = ['nik', 'nisn', 'birth_place', 'birth_date', 'mother_name', 'father_name', 'prev_school_name'];
+            foreach ($fillableFields as $field) {
+                if (! empty($lockedStudent->$field)) {
+                    continue;
+                }
+
+                $sanitizedValue = $this->sanitizeExtractedStudentField($field, $aiResult[$field] ?? null, (string) $lockedStudent->id);
+                if ($sanitizedValue !== null) {
+                    $updates[$field] = $sanitizedValue;
+                    $outboundChanges[$field] = [
+                        'old_value' => null,
+                        'new_value' => $sanitizedValue,
+                    ];
+                }
+            }
+
+            // 4.2. Kunci otomatis jika match_score tinggi
+            if (isset($aiResult['match_score']) && is_numeric($aiResult['match_score']) && (float) $aiResult['match_score'] >= 80) {
+                $isVerified = true;
+                $updates['is_verified_by_ai'] = true;
+                $updates['is_locked'] = true;
+            }
+
+            if ($updates !== []) {
+                $lockedStudent->update($updates);
+            }
 
             if ($outboundChanges !== []) {
                 app(EmisReconciliationService::class)->recordOutboundUpdateTask(
                     entityType: 'student',
-                    entityId: (string) $student->id,
+                    entityId: (string) $lockedStudent->id,
                     sourceType: 'student_document_ai',
-                    sourceId: (string) $document->id,
+                    sourceId: (string) $lockedDocument->id,
                     changedFields: $outboundChanges,
                     actorId: null,
                 );
             }
 
-            Log::info('[JOB] Data siswa berhasil dilengkapi oleh AI', ['student_id' => $student->id, 'fields_updated' => array_keys($updates)]);
+            $lockedDocument->update([
+                'gdrive_file_id' => null, // Akan diisi oleh GDrive job
+                'gdrive_view_url' => null,
+                'file_size' => $this->fileSize,
+                'is_verified_ai' => $isVerified,
+                'ai_verification_result' => $aiResult,
+                'status' => StudentDocument::STATUS_AI_COMPLETED, // AI selesai; menunggu konfirmasi dispatch GDrive
+            ]);
+
+            return [
+                'skipped' => false,
+                'verified' => $isVerified,
+                'fields_updated' => array_keys($updates),
+            ];
+        });
+
+        if (! $transactionResult['skipped']) {
+            if ($transactionResult['verified']) {
+                Log::info('[JOB] Identitas siswa dikunci karena verifikasi AI tinggi', ['student_id' => $student->id]);
+            }
+
+            if ($transactionResult['fields_updated'] !== []) {
+                Log::info('[JOB] Data siswa berhasil dilengkapi oleh AI', [
+                    'student_id' => $student->id,
+                    'fields_updated' => $transactionResult['fields_updated'],
+                ]);
+            }
         }
 
-        $document->update([
-            'gdrive_file_id' => null, // Akan diisi oleh GDrive job
-            'gdrive_view_url' => null,
-            'file_size' => $this->fileSize,
-            'is_verified_ai' => $isVerified,
-            'ai_verification_result' => $aiResult,
-            'status' => 'pending', // Menunggu GDrive upload
-        ]);
+        // 5. Dispatch background job untuk upload ke GDrive secara idempoten setelah transaksi DB commit.
+        // Status baru berubah dari 'ai_completed' -> 'pending' setelah dispatch berhasil agar kegagalan dispatch dapat di-retry.
+        $this->dispatchGoogleDriveUploadIfNeeded($document);
 
-        // 5. Dispatch background job untuk upload ke GDrive
-        UploadToGoogleDriveJob::dispatch('student_document', $document->id);
-
-        // 6. Hapus file sementara hanya setelah seluruh pembaruan DB dan dispatch GDrive berhasil
+        // 6. Hapus file sementara hanya setelah seluruh pembaruan DB dan dispatch GDrive berhasil.
+        // File arsip lokal (archives/student_document/{id}.{ext}) tetap dipertahankan untuk upload & retensi arsip.
         if (file_exists($fullPath)) {
             @unlink($fullPath);
         }
 
         Log::info('[JOB] Dokumen siswa berhasil diverifikasi AI secara lokal dan diteruskan ke GDrive job', [
             'student_id' => $student->id,
-            'verified' => $isVerified,
+            'verified' => $transactionResult['verified'],
+            'skipped' => $transactionResult['skipped'],
         ]);
     }
 
@@ -164,12 +230,78 @@ class ProcessStudentDocumentJob implements ShouldQueue
         ]);
 
         $document = StudentDocument::find($this->documentId);
-        if ($document) {
+        if ($document && ! $this->hasCompletedAiProcessing($document)) {
             $document->update([
-                'status' => 'failed',
+                'status' => StudentDocument::STATUS_FAILED,
                 'ai_verification_result' => ['error' => $safeMessage],
             ]);
         }
+    }
+
+    protected function dispatchUploadJob(string $documentId): void
+    {
+        UploadToGoogleDriveJob::dispatch('student_document', $documentId);
+    }
+
+    private function dispatchGoogleDriveUploadIfNeeded(StudentDocument $document): bool
+    {
+        $storeName = config('services.google_drive.lock_store');
+        $lockStore = is_string($storeName) && $storeName !== '' ? Cache::store($storeName) : Cache::store();
+        $lock = $lockStore->lock('student_document:gdrive_dispatch:'.$document->id, 30);
+
+        try {
+            $lock->block(5);
+        } catch (LockTimeoutException) {
+            Log::info('[JOB] Dispatch GDrive dokumen siswa sedang ditangani worker lain; dilewati.', [
+                'document_id' => $document->id,
+            ]);
+
+            return false;
+        }
+
+        try {
+            $freshDocument = StudentDocument::find($document->id);
+            if (! $freshDocument || ! $this->needsGoogleDriveDispatch($freshDocument)) {
+                return false;
+            }
+
+            $this->dispatchUploadJob($freshDocument->id);
+
+            // Conditional update: jangan menimpa status jika worker sync/async sudah memindahkan ke uploading/uploaded
+            StudentDocument::query()
+                ->whereKey($freshDocument->id)
+                ->where('status', StudentDocument::STATUS_AI_COMPLETED)
+                ->update(['status' => StudentDocument::STATUS_PENDING]);
+
+            return true;
+        } finally {
+            $lock->release();
+        }
+    }
+
+    private function hasCompletedAiProcessing(StudentDocument $document): bool
+    {
+        if (
+            in_array($document->status, [StudentDocument::STATUS_UPLOADING, StudentDocument::STATUS_UPLOADED], true)
+            || filled($document->gdrive_file_id)
+        ) {
+            return true;
+        }
+
+        return in_array($document->status, [
+            StudentDocument::STATUS_AI_COMPLETED,
+            StudentDocument::STATUS_PENDING,
+            StudentDocument::STATUS_COMPLETED,
+            StudentDocument::STATUS_VERIFIED,
+        ], true)
+            && is_array($document->ai_verification_result)
+            && ! array_key_exists('error', $document->ai_verification_result);
+    }
+
+    private function needsGoogleDriveDispatch(StudentDocument $document): bool
+    {
+        return $document->status === StudentDocument::STATUS_AI_COMPLETED
+            && blank($document->gdrive_file_id);
     }
 
     private function sanitizeExtractedStudentField(string $field, mixed $rawValue, string $studentId): ?string

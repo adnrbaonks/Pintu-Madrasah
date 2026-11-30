@@ -53,7 +53,18 @@ return [
         'client_secret' => env('GDRIVE_CLIENT_SECRET'),
         'refresh_token' => env('GDRIVE_REFRESH_TOKEN'),
         'folder_id' => env('GOOGLE_DRIVE_FOLDER_ID', env('GDRIVE_FOLDER_ID')),
+        'shared_drive_id' => env('GOOGLE_DRIVE_SHARED_DRIVE_ID'),
         'public_sharing' => (bool) env('GOOGLE_DRIVE_PUBLIC_SHARING', false),
+        'http_connect_timeout' => (int) env('GOOGLE_DRIVE_HTTP_CONNECT_TIMEOUT', 15),
+        'http_timeout' => (int) env('GOOGLE_DRIVE_HTTP_TIMEOUT', 120),
+        'lock_ttl' => (int) env('GOOGLE_DRIVE_LOCK_TTL', 240),
+        'lock_store' => env('GOOGLE_DRIVE_LOCK_STORE'),
+        'retry_until_minutes' => (int) env('GOOGLE_DRIVE_RETRY_UNTIL_MINUTES', 30),
+        'recovery_stale_minutes' => (int) env('GOOGLE_DRIVE_RECOVERY_STALE_MINUTES', 5),
+        'recovery_batch_size' => (int) env('GOOGLE_DRIVE_RECOVERY_BATCH_SIZE', 50),
+        'reconcile_max_attempts' => (int) env('GOOGLE_DRIVE_RECONCILE_MAX_ATTEMPTS', 3),
+        'reconcile_initial_delay_ms' => (int) env('GOOGLE_DRIVE_RECONCILE_INITIAL_DELAY_MS', 500),
+        'reconcile_max_total_seconds' => (int) env('GOOGLE_DRIVE_RECONCILE_MAX_TOTAL_SECONDS', 15),
     ],
 
     'api_gateway' => [

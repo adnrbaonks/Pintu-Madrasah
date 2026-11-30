@@ -518,6 +518,19 @@ class EmisReconciliationService
             return null;
         }
 
+        if ($sourceId !== null) {
+            $existing = EmisUpdateTask::query()
+                ->where('entity_type', $entityType)
+                ->where('entity_id', $entityId)
+                ->where('source_type', $sourceType)
+                ->where('source_id', $sourceId)
+                ->first();
+
+            if ($existing) {
+                return $existing;
+            }
+        }
+
         return EmisUpdateTask::create([
             'entity_type' => $entityType,
             'entity_id' => $entityId,

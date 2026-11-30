@@ -8,26 +8,48 @@ use App\Models\Student;
 use App\Models\StudentDocument;
 use App\Models\StudentMutation;
 use App\Services\GoogleDriveService;
+use DateTimeInterface;
 use Illuminate\Bus\Queueable;
+use Illuminate\Cache\RedisStore;
+use Illuminate\Contracts\Cache\Lock;
+use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Contracts\Queue\ShouldQueue;
+use Illuminate\Database\Eloquent\Model;
 use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Queue\SerializesModels;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
 use Throwable;
 
 class UploadToGoogleDriveJob implements ShouldQueue
 {
     use Dispatchable, InteractsWithQueue, Queueable, SerializesModels;
 
-    public $tries = 3;
+    /**
+     * Gunakan jendela retryUntil() + maxExceptions agar lock contention ($this->release)
+     * tidak menghabiskan kuota retry kegagalan upload nyata.
+     */
+    public int $tries = 0;
 
-    public $backoff = [30, 60, 120]; // Wait time before retrying
+    public int $maxExceptions = 3;
 
-    protected $type;
+    /**
+     * Harus lebih kecil dari default lock TTL (240s) dan lebih besar dari HTTP timeout (120s).
+     */
+    public int $timeout = 210;
 
-    protected $modelId;
+    /** @var array<int, int> */
+    public array $backoff = [30, 60, 120];
+
+    protected string $type;
+
+    protected string $modelId;
+
+    private ?string $activeLeaseToken = null;
 
     /**
      * Create a new job instance.
@@ -39,57 +61,307 @@ class UploadToGoogleDriveJob implements ShouldQueue
     }
 
     /**
+     * Batas waktu retry job agar lock contention tidak pernah berulang tanpa batas.
+     */
+    public function retryUntil(): DateTimeInterface
+    {
+        $minutes = max(5, (int) config('services.google_drive.retry_until_minutes', 30));
+
+        return now()->addMinutes($minutes);
+    }
+
+    public static function lockKey(string $type, string $modelId): string
+    {
+        return "gdrive_upload:{$type}:{$modelId}";
+    }
+
+    public static function fenceKey(string $type, string $modelId): string
+    {
+        return "gdrive_upload:fence:{$type}:{$modelId}";
+    }
+
+    /**
      * Execute the job.
      */
     public function handle(GoogleDriveService $driveService): void
     {
-        $model = $this->getModel();
-        if (! $model) {
-            Log::warning("UploadToGoogleDriveJob: Model not found. Type: {$this->type}, ID: {$this->modelId}");
+        $lockTtl = $this->resolveLockTtl();
+        $leaseToken = (string) Str::uuid();
+        $lock = $this->acquireUploadLock($lockTtl, $leaseToken);
+
+        if ($lock === null) {
+            Log::info("UploadToGoogleDriveJob: Upload sedang berjalan di worker lain; dijadwalkan ulang tanpa menghitung kegagalan. Type: {$this->type}, ID: {$this->modelId}");
+            if ($this->job !== null) {
+                $this->release(30);
+            }
 
             return;
         }
 
-        $this->updateStatus($model, 'uploading');
-        $this->incrementRetries($model);
-
-        $localPath = $this->getLocalPath($model);
-
-        if (! $localPath || ! Storage::disk('local')->exists($localPath)) {
-            Log::error("UploadToGoogleDriveJob: Local file not found. Path: {$localPath}");
-            $this->updateStatus($model, 'failed');
-
-            return;
-        }
-
-        $absolutePath = Storage::disk('local')->path($localPath);
-        $fileName = basename($localPath);
-        $mimeType = mime_content_type($absolutePath);
+        $this->activeLeaseToken = $leaseToken;
+        $this->recordFenceToken($leaseToken, $lockTtl);
 
         try {
-            $folderId = $driveService->ensureFolderPath(
-                $driveService->resolveArchivePath($this->type, $model)
-            );
-            $driveFile = $driveService->uploadFile($absolutePath, $mimeType, $fileName, $folderId);
+            $claim = DB::transaction(function (): array {
+                $model = $this->getLockedModel();
+                if (! $model) {
+                    return ['state' => 'missing', 'model' => null];
+                }
 
-            if ($driveFile && isset($driveFile['gdrive_file_id'])) {
-                $this->updateSuccess($model, $driveFile['gdrive_file_id'], $driveFile['gdrive_view_url']);
-            } else {
-                throw new \Exception('Google Drive upload failed, invalid response.');
+                if ($this->isAlreadyUploaded($model)) {
+                    return ['state' => 'already_uploaded', 'model' => $model];
+                }
+
+                $this->updateStatus($model, 'uploading');
+                $this->incrementRetries($model);
+
+                return ['state' => 'claimed', 'model' => $model->fresh()];
+            });
+
+            if ($claim['state'] === 'missing') {
+                Log::warning("UploadToGoogleDriveJob: Model not found. Type: {$this->type}, ID: {$this->modelId}");
+
+                return;
             }
-        } catch (Throwable $e) {
-            Log::error('UploadToGoogleDriveJob: Upload failed - '.$e->getMessage());
-            throw $e; // This will trigger the retry mechanism
+
+            if ($claim['state'] === 'already_uploaded') {
+                Log::info("UploadToGoogleDriveJob: Already uploaded, skipping duplicate upload. Type: {$this->type}, ID: {$this->modelId}");
+
+                return;
+            }
+
+            $model = $claim['model'];
+            $localPath = $this->getLocalPath($model);
+
+            if (! $localPath || ! Storage::disk('local')->exists($localPath)) {
+                Log::error("UploadToGoogleDriveJob: Local file not found. Path: {$localPath}");
+                $this->markFailedIfStillOwned($leaseToken);
+
+                return;
+            }
+
+            $absolutePath = Storage::disk('local')->path($localPath);
+            $fileName = basename($localPath);
+            $mimeType = mime_content_type($absolutePath) ?: 'application/octet-stream';
+            $idempotencyKey = $driveService->buildIdempotencyKey($this->type, $this->modelId);
+
+            try {
+                if (! $this->refreshLeaseIfOwned($leaseToken, $lockTtl)) {
+                    Log::warning("UploadToGoogleDriveJob: Lease kedaluwarsa sebelum menyiapkan folder; worker lama berhenti. Type: {$this->type}, ID: {$this->modelId}");
+
+                    return;
+                }
+
+                $folderId = $driveService->ensureFolderPath(
+                    $driveService->resolveArchivePath($this->type, $model)
+                );
+
+                if (! $this->refreshLeaseIfOwned($leaseToken, $lockTtl)) {
+                    Log::warning("UploadToGoogleDriveJob: Lease kedaluwarsa sebelum upload; worker lama berhenti. Type: {$this->type}, ID: {$this->modelId}");
+
+                    return;
+                }
+
+                $driveFile = $driveService->uploadFileIdempotent(
+                    $absolutePath,
+                    $mimeType,
+                    $fileName,
+                    $folderId,
+                    $idempotencyKey,
+                    [
+                        'pintu_doc_type' => $this->type,
+                        'pintu_doc_id' => $this->modelId,
+                    ]
+                );
+
+                if (! is_array($driveFile) || ! isset($driveFile['gdrive_file_id'])) {
+                    throw new \RuntimeException('Google Drive upload failed, invalid response.');
+                }
+
+                $committed = $this->commitSuccessIfStillOwned(
+                    $leaseToken,
+                    (string) $driveFile['gdrive_file_id'],
+                    (string) ($driveFile['gdrive_view_url'] ?? '')
+                );
+
+                if (! $committed) {
+                    Log::warning("UploadToGoogleDriveJob: Commit hasil upload ditolak karena lease diambil alih atau dokumen sudah berstatus uploaded. Type: {$this->type}, ID: {$this->modelId}", [
+                        'stale_file_id' => $driveFile['gdrive_file_id'],
+                    ]);
+                }
+            } catch (Throwable $e) {
+                Log::error('UploadToGoogleDriveJob: Upload failed - '.$e->getMessage(), [
+                    'type' => $this->type,
+                    'model_id' => $this->modelId,
+                ]);
+                throw $e;
+            }
+        } finally {
+            $this->releaseLockAndFenceIfOwned($lock, $leaseToken);
         }
     }
 
     public function failed(Throwable $exception): void
     {
-        $model = $this->getModel();
-        if ($model) {
+        DB::transaction(function () use ($exception): void {
+            $model = $this->getLockedModel();
+            if (! $model || $this->isAlreadyUploaded($model)) {
+                return;
+            }
+
+            if ($this->hasActiveForeignLease()) {
+                Log::warning("UploadToGoogleDriveJob: Callback failed() dilewati karena worker lain masih memegang lease aktif. Type: {$this->type}, ID: {$this->modelId}", [
+                    'error' => $exception->getMessage(),
+                ]);
+
+                return;
+            }
+
             $this->updateStatus($model, 'failed');
             Log::error("UploadToGoogleDriveJob: Job failed completely after retries. Type: {$this->type}, ID: {$this->modelId}. Error: ".$exception->getMessage());
+        });
+    }
+
+    protected function resolveLockTtl(): int
+    {
+        $httpTimeout = max(15, (int) config('services.google_drive.http_timeout', 120));
+        $configuredTtl = (int) config('services.google_drive.lock_ttl', 240);
+
+        return max($configuredTtl, $httpTimeout + 60);
+    }
+
+    protected function lockRepository()
+    {
+        $store = config('services.google_drive.lock_store');
+
+        return is_string($store) && $store !== '' ? Cache::store($store) : Cache::store();
+    }
+
+    protected function acquireUploadLock(int $lockTtl, string $ownerToken): ?Lock
+    {
+        $lock = $this->lockRepository()->lock(self::lockKey($this->type, $this->modelId), $lockTtl, $ownerToken);
+
+        try {
+            $lock->block(5);
+
+            return $lock;
+        } catch (LockTimeoutException) {
+            return null;
         }
+    }
+
+    protected function recordFenceToken(string $leaseToken, int $lockTtl): void
+    {
+        $this->lockRepository()->put(
+            self::fenceKey($this->type, $this->modelId),
+            $leaseToken,
+            $lockTtl + 300
+        );
+    }
+
+    protected function isStillLockOwner(string $leaseToken): bool
+    {
+        $current = $this->lockRepository()->get(self::fenceKey($this->type, $this->modelId));
+
+        return is_string($current) && hash_equals($current, $leaseToken);
+    }
+
+    /**
+     * Perpanjang TTL lock utama (atomic compare-and-expire pada Redis) dan fence token
+     * secara aman selama fencing token masih milik worker ini.
+     */
+    protected function refreshLeaseIfOwned(string $leaseToken, int $lockTtl): bool
+    {
+        if (! $this->isStillLockOwner($leaseToken)) {
+            return false;
+        }
+
+        $repository = $this->lockRepository();
+        $store = $repository->getStore();
+
+        if ($store instanceof RedisStore) {
+            $prefixedLockKey = $store->getPrefix().self::lockKey($this->type, $this->modelId);
+            $extended = (int) $store->lockConnection()->eval(
+                'if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("expire", KEYS[1], ARGV[2]) else return 0 end',
+                1,
+                $prefixedLockKey,
+                $leaseToken,
+                $lockTtl
+            );
+
+            if ($extended === 0) {
+                return false;
+            }
+        }
+
+        $this->recordFenceToken($leaseToken, $lockTtl);
+
+        return true;
+    }
+
+    protected function hasActiveForeignLease(): bool
+    {
+        $currentFence = $this->lockRepository()->get(self::fenceKey($this->type, $this->modelId));
+        if (! is_string($currentFence) || $currentFence === '') {
+            return false;
+        }
+
+        if ($this->activeLeaseToken !== null && hash_equals($currentFence, $this->activeLeaseToken)) {
+            return false;
+        }
+
+        // Periksa secara non-blocking apakah lock utama masih dipegang worker lain.
+        $probe = $this->lockRepository()->lock(self::lockKey($this->type, $this->modelId), 5);
+        if ($probe->get()) {
+            $probe->release();
+
+            return false;
+        }
+
+        return true;
+    }
+
+    protected function commitSuccessIfStillOwned(string $leaseToken, string $fileId, string $viewUrl): bool
+    {
+        return DB::transaction(function () use ($leaseToken, $fileId, $viewUrl): bool {
+            $lockedModel = $this->getLockedModel();
+            if (! $lockedModel || $this->isAlreadyUploaded($lockedModel)) {
+                return false;
+            }
+
+            if (! $this->isStillLockOwner($leaseToken)) {
+                return false;
+            }
+
+            $this->updateSuccess($lockedModel, $fileId, $viewUrl);
+
+            return true;
+        });
+    }
+
+    protected function markFailedIfStillOwned(string $leaseToken): void
+    {
+        DB::transaction(function () use ($leaseToken): void {
+            $lockedModel = $this->getLockedModel();
+            if (! $lockedModel || $this->isAlreadyUploaded($lockedModel)) {
+                return;
+            }
+
+            if (! $this->isStillLockOwner($leaseToken)) {
+                return;
+            }
+
+            $this->updateStatus($lockedModel, 'failed');
+        });
+    }
+
+    protected function releaseLockAndFenceIfOwned(Lock $lock, string $leaseToken): void
+    {
+        if ($this->isStillLockOwner($leaseToken)) {
+            $this->lockRepository()->forget(self::fenceKey($this->type, $this->modelId));
+        }
+
+        $lock->release();
     }
 
     protected function getModel()
@@ -101,6 +373,30 @@ class UploadToGoogleDriveJob implements ShouldQueue
             'staff_document' => StaffDocument::find($this->modelId),
             'photo' => Student::find($this->modelId),
             default => null,
+        };
+    }
+
+    protected function getLockedModel(): ?Model
+    {
+        $query = match ($this->type) {
+            'ppdb' => PpdbDocument::query(),
+            'mutation' => StudentMutation::query(),
+            'student_document' => StudentDocument::query(),
+            'staff_document' => StaffDocument::query(),
+            'photo' => Student::query(),
+            default => null,
+        };
+
+        return $query?->whereKey($this->modelId)->lockForUpdate()->first();
+    }
+
+    protected function isAlreadyUploaded(Model $model): bool
+    {
+        return match ($this->type) {
+            'ppdb', 'student_document', 'staff_document' => $model->status === 'uploaded' && filled($model->gdrive_file_id),
+            'mutation' => $model->document_status === 'uploaded' && filled($model->gdrive_file_id),
+            'photo' => $model->photo_upload_status === 'uploaded' && filled($model->gdrive_photo_id),
+            default => false,
         };
     }
 

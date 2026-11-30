@@ -7,6 +7,7 @@ use Illuminate\Console\Command;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
 use RuntimeException;
+use Symfony\Component\Process\Process;
 use Throwable;
 
 class RunBackup extends Command
@@ -40,11 +41,14 @@ class RunBackup extends Command
                 return self::FAILURE;
             }
         } catch (Throwable $e) {
+            $rawPassword = (string) config("database.connections.{$connection}.password", '');
+            $safeError = $this->redactSecret($e->getMessage(), $rawPassword);
+
             Log::error('[BACKUP] Pembuatan dump database gagal', [
                 'driver' => $driver,
-                'error' => $e->getMessage(),
+                'error' => $safeError,
             ]);
-            $this->error('Backup gagal: '.$e->getMessage());
+            $this->error('Backup gagal: '.$safeError);
 
             return self::FAILURE;
         }
@@ -115,7 +119,8 @@ class RunBackup extends Command
 
     private function dumpMysql(string $connection, string $targetPath): void
     {
-        $c = config("database.connections.{$connection}");
+        $c = config("database.connections.{$connection}", []);
+        $rawPassword = (string) ($c['password'] ?? '');
         $defaultsFile = tempnam(sys_get_temp_dir(), 'pintu_mycnf_');
         if ($defaultsFile === false) {
             throw new RuntimeException('Gagal membuat file konfigurasi sementara mysqldump.');
@@ -124,44 +129,99 @@ class RunBackup extends Command
         @chmod($defaultsFile, 0600);
 
         try {
-            $escapedPassword = str_replace(['\\', '"'], ['\\\\', '\\"'], (string) ($c['password'] ?? ''));
+            $sanitizedPassword = str_replace(["\r", "\n"], '', $rawPassword);
+            $escapedPassword = str_replace(['\\', '"'], ['\\\\', '\\"'], $sanitizedPassword);
             $cnfLines = [
                 '[client]',
-                'host='.(string) ($c['host'] ?? '127.0.0.1'),
-                'port='.(string) ($c['port'] ?? '3306'),
-                'user='.(string) ($c['username'] ?? ''),
+                'host='.str_replace(["\r", "\n"], '', (string) ($c['host'] ?? '127.0.0.1')),
+                'port='.str_replace(["\r", "\n"], '', (string) ($c['port'] ?? '3306')),
+                'user='.str_replace(["\r", "\n"], '', (string) ($c['username'] ?? '')),
                 'password="'.$escapedPassword.'"',
             ];
 
             if (! empty($c['unix_socket'])) {
-                $cnfLines[] = 'socket='.(string) $c['unix_socket'];
+                $cnfLines[] = 'socket='.str_replace(["\r", "\n"], '', (string) $c['unix_socket']);
             }
 
-            file_put_contents($defaultsFile, implode("\n", $cnfLines)."\n");
+            if (file_put_contents($defaultsFile, implode("\n", $cnfLines)."\n") === false) {
+                throw new RuntimeException('Gagal menulis file konfigurasi sementara mysqldump.');
+            }
 
-            $cmd = sprintf(
-                'mysqldump --defaults-extra-file=%s --single-transaction --quick --routines --result-file=%s %s 2>&1',
-                escapeshellarg($defaultsFile),
-                escapeshellarg($targetPath),
-                escapeshellarg((string) ($c['database'] ?? ''))
-            );
+            $binary = (string) config('database.backup.mysqldump_binary', 'mysqldump');
+            $command = [
+                $binary,
+                '--defaults-extra-file='.$defaultsFile,
+                '--single-transaction',
+                '--quick',
+                '--routines',
+                '--triggers',
+                '--result-file='.$targetPath,
+                (string) ($c['database'] ?? ''),
+            ];
 
-            $out = [];
-            $code = 0;
-            exec($cmd, $out, $code);
+            $process = $this->createMysqlDumpProcess($command);
+            $process->run();
 
-            if ($code !== 0 || ! file_exists($targetPath) || filesize($targetPath) === 0) {
+            if (! $process->isSuccessful() || ! file_exists($targetPath) || filesize($targetPath) === 0) {
                 if (file_exists($targetPath)) {
                     @unlink($targetPath);
                 }
 
-                $stderrSummary = trim(implode("\n", array_slice($out, 0, 5)));
-                throw new RuntimeException('mysqldump gagal (exit '.$code.')'.($stderrSummary !== '' ? ': '.$stderrSummary : ''));
+                $diagnostic = trim($process->getErrorOutput());
+                if ($diagnostic === '') {
+                    $diagnostic = trim($process->getOutput());
+                }
+
+                $diagnosticLines = $diagnostic !== ''
+                    ? array_slice(preg_split('/\r\n|\r|\n/', $diagnostic) ?: [], 0, 5)
+                    : [];
+                $stderrSummary = $this->redactSecret(trim(implode("\n", $diagnosticLines)), $rawPassword);
+
+                if ($process->isSuccessful()) {
+                    throw new RuntimeException('Hasil backup MySQL kosong.');
+                }
+
+                $exitCode = $process->getExitCode() ?? 1;
+                throw new RuntimeException('mysqldump gagal (exit '.$exitCode.')'.($stderrSummary !== '' ? ': '.$stderrSummary : ''));
             }
+        } catch (Throwable $e) {
+            if (file_exists($targetPath)) {
+                @unlink($targetPath);
+            }
+
+            if ($e instanceof RuntimeException) {
+                throw $e;
+            }
+
+            throw new RuntimeException(
+                'Eksekusi mysqldump gagal: '.$this->redactSecret($e->getMessage(), $rawPassword),
+                0,
+                $e
+            );
         } finally {
             if (file_exists($defaultsFile)) {
                 @unlink($defaultsFile);
             }
         }
+    }
+
+    /**
+     * @param  array<int, string>  $command
+     */
+    protected function createMysqlDumpProcess(array $command): Process
+    {
+        $process = new Process($command);
+        $process->setTimeout(600);
+
+        return $process;
+    }
+
+    private function redactSecret(string $message, string $secret): string
+    {
+        if ($secret === '') {
+            return $message;
+        }
+
+        return str_replace($secret, '[REDACTED]', $message);
     }
 }

@@ -7,6 +7,22 @@ use Illuminate\Support\Str;
 
 class StudentDocument extends Model
 {
+    public const STATUS_PROCESSING = 'processing';
+
+    public const STATUS_AI_COMPLETED = 'ai_completed';
+
+    public const STATUS_PENDING = 'pending';
+
+    public const STATUS_UPLOADING = 'uploading';
+
+    public const STATUS_UPLOADED = 'uploaded';
+
+    public const STATUS_FAILED = 'failed';
+
+    public const STATUS_COMPLETED = 'completed';
+
+    public const STATUS_VERIFIED = 'verified';
+
     protected $keyType = 'string';
 
     public $incrementing = false;

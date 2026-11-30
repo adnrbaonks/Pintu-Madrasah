@@ -2,15 +2,25 @@
 
 namespace App\Services;
 
+use App\Exceptions\GoogleDriveLookupException;
 use App\Models\AcademicYear;
 use App\Models\Student;
+use App\Support\GoogleDriveLookupResult;
+use Google\Service\Drive\FileList as GoogleDriveFileList;
+use Google\Service\Exception as GoogleServiceException;
 use Google_Client;
 use Google_Service_Drive;
 use Google_Service_Drive_DriveFile;
+use GuzzleHttp\Client as GuzzleClient;
+use GuzzleHttp\Exception\ConnectException;
+use GuzzleHttp\Exception\RequestException;
 use Illuminate\Support\Facades\Log;
+use Throwable;
 
 class GoogleDriveService
 {
+    public const IDEMPOTENCY_PROPERTY_KEY = 'pintu_idempotency_key';
+
     protected Google_Client $client;
 
     protected Google_Service_Drive $service;
@@ -20,6 +30,13 @@ class GoogleDriveService
     public function __construct()
     {
         $this->client = new Google_Client;
+
+        $connectTimeout = max(5, (int) config('services.google_drive.http_connect_timeout', 15));
+        $httpTimeout = max($connectTimeout + 5, (int) config('services.google_drive.http_timeout', 120));
+        $this->client->setHttpClient(new GuzzleClient([
+            'connect_timeout' => $connectTimeout,
+            'timeout' => $httpTimeout,
+        ]));
 
         // ── Prioritas 1: Service Account (sesuai blueprint + .env.example) ──
         $saJson = config('services.google_drive.service_account_json');
@@ -46,6 +63,469 @@ class GoogleDriveService
         $this->service = new Google_Service_Drive($this->client);
         $folderId = config('services.google_drive.folder_id');
         $this->folderId = is_string($folderId) && $folderId !== '' ? $folderId : null;
+    }
+
+    /**
+     * Ganti HTTP client Guzzle internal (berguna untuk pengujian/transport kustom).
+     */
+    public function setHttpClient(GuzzleClient $httpClient): void
+    {
+        $this->client->setHttpClient($httpClient);
+    }
+
+    /**
+     * Buat kunci idempotensi stabil berbasis tipe dan ID entitas (bukan nama file atau folder).
+     */
+    public function buildIdempotencyKey(string $type, string $modelId): string
+    {
+        return hash('sha256', "pintu:{$type}:{$modelId}");
+    }
+
+    /**
+     * Lookup idempotency lintas folder berbasis appProperties dengan 3 status eksplisit:
+     * - FOUND: file ditemukan dan appProperties cocok dengan identitas dokumen.
+     * - NOT_FOUND: pencarian valid ke Google Drive berhasil dan file belum ada.
+     * - LOOKUP_ERROR: timeout, jaringan, auth/rate-limit/server error, atau respons tidak valid.
+     *
+     * Pencarian sengaja tidak membatasi `'<folderId>' in parents` agar file yang berada di
+     * folder arsip tahun ajaran lama atau dipindahkan admin tetap ditemukan dalam ruang Drive
+     * yang dikelola aplikasi (scope DRIVE_FILE + appProperties privat per aplikasi).
+     *
+     * @param  array<string, string>  $expectedMetadata
+     */
+    public function lookupFileByIdempotencyKey(
+        string $idempotencyKey,
+        ?string $folderId = null,
+        array $expectedMetadata = []
+    ): GoogleDriveLookupResult {
+        if (! isset($this->service)) {
+            return GoogleDriveLookupResult::error(
+                reason: 'service_uninitialized',
+                message: 'Google Drive service client is not initialized.',
+                httpStatus: null,
+                transient: false,
+            );
+        }
+
+        try {
+            $safeKey = str_replace("'", "\\'", $idempotencyKey);
+            $query = sprintf(
+                "appProperties has { key='%s' and value='%s' } and trashed=false",
+                self::IDEMPOTENCY_PROPERTY_KEY,
+                $safeKey
+            );
+
+            $params = [
+                'q' => $query,
+                'fields' => 'files(id, name, webViewLink, parents, appProperties, createdTime)',
+                'pageSize' => 10,
+                'orderBy' => 'createdTime asc',
+                'supportsAllDrives' => true,
+                'includeItemsFromAllDrives' => true,
+            ];
+
+            $sharedDriveId = config('services.google_drive.shared_drive_id');
+            if (is_string($sharedDriveId) && $sharedDriveId !== '') {
+                $params['corpora'] = 'drive';
+                $params['driveId'] = $sharedDriveId;
+            }
+
+            $found = $this->service->files->listFiles($params);
+
+            if (! ($found instanceof GoogleDriveFileList) && (! is_object($found) || ! method_exists($found, 'getFiles'))) {
+                return GoogleDriveLookupResult::error(
+                    reason: 'invalid_response',
+                    message: 'Google Drive lookup returned an invalid response object.',
+                    httpStatus: null,
+                    transient: true,
+                );
+            }
+
+            $files = $found->getFiles();
+            if (! is_array($files)) {
+                return GoogleDriveLookupResult::error(
+                    reason: 'invalid_response',
+                    message: 'Google Drive lookup returned a non-array file list.',
+                    httpStatus: null,
+                    transient: true,
+                );
+            }
+
+            if ($files === []) {
+                return GoogleDriveLookupResult::notFound();
+            }
+
+            foreach ($files as $candidate) {
+                if (! is_object($candidate) || ! method_exists($candidate, 'getId')) {
+                    return GoogleDriveLookupResult::error(
+                        reason: 'invalid_response',
+                        message: 'Google Drive lookup returned a malformed file entry.',
+                        httpStatus: null,
+                        transient: true,
+                    );
+                }
+
+                $fileId = $candidate->getId();
+                if (! is_string($fileId) || $fileId === '') {
+                    return GoogleDriveLookupResult::error(
+                        reason: 'invalid_response',
+                        message: 'Google Drive lookup returned a file entry without a valid ID.',
+                        httpStatus: null,
+                        transient: true,
+                    );
+                }
+
+                $rawProps = method_exists($candidate, 'getAppProperties') ? $candidate->getAppProperties() : null;
+                if (! is_array($rawProps)) {
+                    return GoogleDriveLookupResult::error(
+                        reason: 'invalid_response',
+                        message: 'Google Drive lookup response is missing appProperties metadata required for verification.',
+                        httpStatus: null,
+                        transient: true,
+                    );
+                }
+
+                $normalizedProps = [];
+                foreach ($rawProps as $k => $v) {
+                    if (is_string($k) && is_scalar($v)) {
+                        $normalizedProps[$k] = (string) $v;
+                    }
+                }
+
+                $storedKey = $normalizedProps[self::IDEMPOTENCY_PROPERTY_KEY] ?? null;
+                if (! is_string($storedKey) || ! hash_equals($idempotencyKey, $storedKey)) {
+                    Log::warning('[GDRIVE] Mengabaikan kandidat file dengan appProperties idempotency key tidak cocok.', [
+                        'candidate_file_id' => $fileId,
+                        'idempotency_key_prefix' => substr($idempotencyKey, 0, 12),
+                    ]);
+
+                    continue;
+                }
+
+                if (! $this->matchesExpectedMetadata($normalizedProps, $expectedMetadata)) {
+                    Log::warning('[GDRIVE] Mengabaikan kandidat file karena metadata dokumen tidak cocok.', [
+                        'candidate_file_id' => $fileId,
+                        'idempotency_key_prefix' => substr($idempotencyKey, 0, 12),
+                    ]);
+
+                    continue;
+                }
+
+                $viewUrl = method_exists($candidate, 'getWebViewLink') ? $candidate->getWebViewLink() : null;
+
+                return GoogleDriveLookupResult::found(
+                    gdriveFileId: $fileId,
+                    gdriveViewUrl: is_string($viewUrl) ? $viewUrl : null,
+                    appProperties: $normalizedProps,
+                );
+            }
+
+            return GoogleDriveLookupResult::notFound();
+        } catch (Throwable $e) {
+            $classified = $this->classifyDriveException($e);
+
+            Log::warning('[GDRIVE] Gagal memeriksa file eksisting berdasarkan idempotency key (fail-closed)', [
+                'idempotency_key_prefix' => substr($idempotencyKey, 0, 12),
+                'reason' => $classified['reason'],
+                'http_status' => $classified['http_status'],
+                'transient' => $classified['transient'],
+                'error' => $e->getMessage(),
+            ]);
+
+            return GoogleDriveLookupResult::error(
+                reason: $classified['reason'],
+                message: 'Google Drive idempotency lookup failed ('.$classified['reason'].'): '.$e->getMessage(),
+                httpStatus: $classified['http_status'],
+                transient: $classified['transient'],
+                exception: $e,
+            );
+        }
+    }
+
+    /**
+     * Cari file yang sudah terunggah di Google Drive berdasarkan appProperties idempotency key.
+     *
+     * Mengembalikan array file saat FOUND, null saat NOT_FOUND yang terverifikasi,
+     * dan melempar GoogleDriveLookupException saat LOOKUP_ERROR (fail-closed).
+     *
+     * @return array{gdrive_file_id: string, gdrive_view_url: ?string}|null
+     *
+     * @throws GoogleDriveLookupException
+     */
+    public function findFileByIdempotencyKey(string $idempotencyKey, ?string $folderId = null): ?array
+    {
+        $result = $this->lookupFileByIdempotencyKey($idempotencyKey, $folderId);
+
+        if ($result->isError()) {
+            throw $result->toException();
+        }
+
+        return $result->toFileArray();
+    }
+
+    /**
+     * Unggah file dengan pola effectively-once (fail-closed):
+     * 1) Pra-upload lookup lintas folder berdasarkan appProperties idempotency key.
+     *    - FOUND -> kembalikan file eksisting tanpa upload baru.
+     *    - LOOKUP_ERROR -> lempar GoogleDriveLookupException (TIDAK melakukan upload baru).
+     *    - NOT_FOUND -> lanjutkan upload baru dengan menyematkan appProperties.
+     * 2) Jika upload mengalami error ambigu/sementara (timeout, jaringan, 408/429/5xx),
+     *    lakukan rekonsiliasi berbatas dengan exponential backoff untuk menangani
+     *    eventual consistency Google Drive sebelum melempar error agar queue melakukan retry.
+     *
+     * @param  array<string, string>  $metadata
+     * @return array{gdrive_file_id: string, gdrive_view_url: ?string}|null
+     */
+    public function uploadFileIdempotent(
+        string $filePath,
+        string $mimeType,
+        string $originalName,
+        ?string $folderId,
+        string $idempotencyKey,
+        array $metadata = []
+    ): ?array {
+        // Kompatibilitas dengan subclass test yang hanya meng-override uploadFile() tanpa menginisialisasi service Drive.
+        if (static::class !== self::class && ! isset($this->service)) {
+            return $this->uploadFile($filePath, $mimeType, $originalName, $folderId);
+        }
+
+        $lookup = $this->lookupFileByIdempotencyKey($idempotencyKey, $folderId, $metadata);
+        if ($lookup->isFound()) {
+            Log::info('[GDRIVE] File eksisting ditemukan melalui idempotency key; upload duplikat dilewati.', [
+                'file_id' => $lookup->gdriveFileId,
+                'idempotency_key_prefix' => substr($idempotencyKey, 0, 12),
+            ]);
+
+            return $lookup->toFileArray();
+        }
+
+        if ($lookup->isError()) {
+            throw $lookup->toException();
+        }
+
+        $targetFolder = $folderId ?? $this->folderId;
+        if (! $targetFolder) {
+            Log::warning('[GDRIVE] Folder ID belum dikonfigurasi (GOOGLE_DRIVE_FOLDER_ID)');
+
+            return null;
+        }
+
+        $appProperties = array_merge($metadata, [
+            self::IDEMPOTENCY_PROPERTY_KEY => $idempotencyKey,
+        ]);
+
+        try {
+            $file = new Google_Service_Drive_DriveFile;
+            $file->setName($originalName);
+            $file->setParents([$targetFolder]);
+            $file->setAppProperties($appProperties);
+
+            $result = $this->service->files->create(
+                $file,
+                [
+                    'data' => file_get_contents($filePath),
+                    'mimeType' => $mimeType,
+                    'uploadType' => 'multipart',
+                    'fields' => 'id, webViewLink, appProperties',
+                    'supportsAllDrives' => true,
+                ]
+            );
+
+            $uploadedId = $result->getId();
+            if (! is_string($uploadedId) || $uploadedId === '') {
+                throw new \RuntimeException('Google Drive upload returned an empty file ID.');
+            }
+
+            Log::info('[GDRIVE] File uploaded successfully (private ACL, idempotent metadata)', [
+                'file_id' => $uploadedId,
+                'idempotency_key_prefix' => substr($idempotencyKey, 0, 12),
+            ]);
+
+            return [
+                'gdrive_file_id' => $uploadedId,
+                'gdrive_view_url' => $result->getWebViewLink(),
+            ];
+        } catch (Throwable $e) {
+            $uploadError = $this->classifyDriveException($e);
+
+            Log::warning('[GDRIVE] Upload gagal atau timeout; mengevaluasi rekonsiliasi via idempotency key.', [
+                'idempotency_key_prefix' => substr($idempotencyKey, 0, 12),
+                'reason' => $uploadError['reason'],
+                'http_status' => $uploadError['http_status'],
+                'transient' => $uploadError['transient'],
+                'error' => $e->getMessage(),
+            ]);
+
+            if (! $uploadError['transient']) {
+                throw $e;
+            }
+
+            return $this->reconcileAfterUploadFailure($idempotencyKey, $folderId, $metadata, $e);
+        }
+    }
+
+    /**
+     * Rekonsiliasi berbatas pasca-timeout/error upload sementara dengan exponential backoff
+     * untuk mengantisipasi eventual consistency pencarian appProperties Google Drive.
+     *
+     * Tidak pernah memicu upload ulang di dalam pemanggilan yang sama. Jika tetap tidak
+     * konklusif setelah batas percobaan atau batas waktu total tercapai, lempar exception
+     * agar Laravel Queue menjalankan retry sesuai kebijakan (backoff + maxExceptions + retryUntil).
+     *
+     * @param  array<string, string>  $metadata
+     * @return array{gdrive_file_id: string, gdrive_view_url: ?string}
+     */
+    protected function reconcileAfterUploadFailure(
+        string $idempotencyKey,
+        ?string $folderId,
+        array $metadata,
+        Throwable $uploadException
+    ): array {
+        $maxAttempts = max(1, min(5, (int) config('services.google_drive.reconcile_max_attempts', 3)));
+        $initialDelayMs = max(0, min(5000, (int) config('services.google_drive.reconcile_initial_delay_ms', 500)));
+        $maxTotalSeconds = max(1, min(30, (int) config('services.google_drive.reconcile_max_total_seconds', 15)));
+        $deadline = microtime(true) + $maxTotalSeconds;
+
+        $lastResult = null;
+
+        for ($attempt = 1; $attempt <= $maxAttempts; $attempt++) {
+            $remainingMs = (int) floor(($deadline - microtime(true)) * 1000);
+            if ($attempt > 1 && $remainingMs <= 0) {
+                break;
+            }
+
+            if ($initialDelayMs > 0) {
+                $delayMs = (int) min($initialDelayMs * (2 ** ($attempt - 1)), max(0, $remainingMs));
+                if ($delayMs > 0) {
+                    $this->sleepMilliseconds($delayMs);
+                }
+            }
+
+            $result = $this->lookupFileByIdempotencyKey($idempotencyKey, $folderId, $metadata);
+            $lastResult = $result;
+
+            if ($result->isFound()) {
+                Log::info('[GDRIVE] Rekonsiliasi pasca-timeout berhasil menemukan file di Google Drive.', [
+                    'file_id' => $result->gdriveFileId,
+                    'attempt' => $attempt,
+                    'idempotency_key_prefix' => substr($idempotencyKey, 0, 12),
+                ]);
+
+                return $result->toFileArray();
+            }
+
+            if ($result->isError() && ! $result->transient) {
+                throw $result->toException();
+            }
+        }
+
+        if ($lastResult !== null && $lastResult->isError()) {
+            throw $lastResult->toException();
+        }
+
+        throw new GoogleDriveLookupException(
+            message: 'Google Drive post-timeout reconciliation was inconclusive after '.$maxAttempts.' lookup attempt(s); deferring to queue retry.',
+            reason: 'reconciliation_inconclusive',
+            httpStatus: null,
+            transient: true,
+            previous: $uploadException,
+        );
+    }
+
+    protected function sleepMilliseconds(int $milliseconds): void
+    {
+        if ($milliseconds > 0) {
+            usleep($milliseconds * 1000);
+        }
+    }
+
+    /**
+     * Pastikan metadata identitas dokumen pada appProperties tidak bertentangan dengan dokumen target.
+     *
+     * @param  array<string, string>  $storedProps
+     * @param  array<string, string>  $expectedMetadata
+     */
+    protected function matchesExpectedMetadata(array $storedProps, array $expectedMetadata): bool
+    {
+        foreach (['pintu_doc_type', 'pintu_doc_id'] as $key) {
+            if (! isset($expectedMetadata[$key]) || $expectedMetadata[$key] === '') {
+                continue;
+            }
+
+            if (isset($storedProps[$key]) && ! hash_equals((string) $expectedMetadata[$key], (string) $storedProps[$key])) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Klasifikasikan exception Google Drive / Guzzle menjadi reason, HTTP status, dan sifat transient.
+     *
+     * @return array{reason: string, http_status: ?int, transient: bool}
+     */
+    protected function classifyDriveException(Throwable $e): array
+    {
+        if ($e instanceof GoogleDriveLookupException) {
+            return [
+                'reason' => $e->reason(),
+                'http_status' => $e->httpStatus(),
+                'transient' => $e->isTransient(),
+            ];
+        }
+
+        $httpStatus = null;
+
+        if ($e instanceof GoogleServiceException) {
+            $code = (int) $e->getCode();
+            if ($code >= 400 && $code <= 599) {
+                $httpStatus = $code;
+            }
+        } elseif ($e instanceof RequestException && $e->hasResponse()) {
+            $httpStatus = $e->getResponse()?->getStatusCode();
+        } elseif ((int) $e->getCode() >= 400 && (int) $e->getCode() <= 599) {
+            $httpStatus = (int) $e->getCode();
+        }
+
+        if ($httpStatus === 401) {
+            return ['reason' => 'http_401', 'http_status' => 401, 'transient' => false];
+        }
+
+        if ($httpStatus === 403) {
+            return ['reason' => 'http_403', 'http_status' => 403, 'transient' => false];
+        }
+
+        if ($httpStatus === 429) {
+            return ['reason' => 'http_429', 'http_status' => 429, 'transient' => true];
+        }
+
+        if ($httpStatus === 408) {
+            return ['reason' => 'timeout', 'http_status' => 408, 'transient' => true];
+        }
+
+        if ($httpStatus !== null && $httpStatus >= 500 && $httpStatus <= 599) {
+            return ['reason' => 'http_'.$httpStatus, 'http_status' => $httpStatus, 'transient' => true];
+        }
+
+        if ($httpStatus !== null && $httpStatus >= 400 && $httpStatus < 500) {
+            return ['reason' => 'http_'.$httpStatus, 'http_status' => $httpStatus, 'transient' => false];
+        }
+
+        $message = strtolower($e->getMessage());
+        if (
+            str_contains($message, 'timed out')
+            || str_contains($message, 'timeout')
+            || str_contains($message, 'curl error 28')
+        ) {
+            return ['reason' => 'timeout', 'http_status' => null, 'transient' => true];
+        }
+
+        if ($e instanceof ConnectException) {
+            return ['reason' => 'network_error', 'http_status' => null, 'transient' => true];
+        }
+
+        return ['reason' => 'lookup_error', 'http_status' => $httpStatus, 'transient' => true];
     }
 
     /**
