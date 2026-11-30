@@ -7,10 +7,14 @@ use App\Models\Student;
 use Google_Client;
 use Google_Service_Drive;
 use Google_Service_Drive_DriveFile;
+use GuzzleHttp\Client as GuzzleClient;
 use Illuminate\Support\Facades\Log;
+use Throwable;
 
 class GoogleDriveService
 {
+    public const IDEMPOTENCY_PROPERTY_KEY = 'pintu_idempotency_key';
+
     protected Google_Client $client;
 
     protected Google_Service_Drive $service;
@@ -20,6 +24,13 @@ class GoogleDriveService
     public function __construct()
     {
         $this->client = new Google_Client;
+
+        $connectTimeout = max(5, (int) config('services.google_drive.http_connect_timeout', 15));
+        $httpTimeout = max($connectTimeout + 5, (int) config('services.google_drive.http_timeout', 120));
+        $this->client->setHttpClient(new GuzzleClient([
+            'connect_timeout' => $connectTimeout,
+            'timeout' => $httpTimeout,
+        ]));
 
         // ── Prioritas 1: Service Account (sesuai blueprint + .env.example) ──
         $saJson = config('services.google_drive.service_account_json');
@@ -46,6 +57,158 @@ class GoogleDriveService
         $this->service = new Google_Service_Drive($this->client);
         $folderId = config('services.google_drive.folder_id');
         $this->folderId = is_string($folderId) && $folderId !== '' ? $folderId : null;
+    }
+
+    /**
+     * Buat kunci idempotensi stabil berbasis tipe dan ID entitas (bukan nama file).
+     */
+    public function buildIdempotencyKey(string $type, string $modelId): string
+    {
+        return hash('sha256', "pintu:{$type}:{$modelId}");
+    }
+
+    /**
+     * Cari file yang sudah terunggah di Google Drive berdasarkan appProperties idempotency key.
+     *
+     * @return array{gdrive_file_id: string, gdrive_view_url: ?string}|null
+     */
+    public function findFileByIdempotencyKey(string $idempotencyKey, ?string $folderId = null): ?array
+    {
+        if (! isset($this->service)) {
+            return null;
+        }
+
+        try {
+            $safeKey = str_replace("'", "\\'", $idempotencyKey);
+            $query = sprintf(
+                "appProperties has { key='%s' and value='%s' } and trashed=false",
+                self::IDEMPOTENCY_PROPERTY_KEY,
+                $safeKey
+            );
+
+            $targetFolder = $folderId ?? $this->folderId;
+            if (is_string($targetFolder) && $targetFolder !== '') {
+                $query .= sprintf(" and '%s' in parents", str_replace("'", "\\'", $targetFolder));
+            }
+
+            $found = $this->service->files->listFiles([
+                'q' => $query,
+                'fields' => 'files(id, webViewLink, appProperties)',
+                'pageSize' => 1,
+            ]);
+
+            $files = $found->getFiles();
+            if (empty($files)) {
+                return null;
+            }
+
+            $first = $files[0];
+            $fileId = $first->getId();
+            if (! is_string($fileId) || $fileId === '') {
+                return null;
+            }
+
+            return [
+                'gdrive_file_id' => $fileId,
+                'gdrive_view_url' => $first->getWebViewLink(),
+            ];
+        } catch (Throwable $e) {
+            Log::warning('[GDRIVE] Gagal memeriksa file eksisting berdasarkan idempotency key', [
+                'idempotency_key_prefix' => substr($idempotencyKey, 0, 12),
+                'error' => $e->getMessage(),
+            ]);
+
+            return null;
+        }
+    }
+
+    /**
+     * Unggah file dengan pola effectively-once:
+     * 1) Cek file eksisting berdasarkan idempotency key pada appProperties.
+     * 2) Jika belum ada, unggah dengan menyematkan appProperties idempotency key.
+     * 3) Jika unggah melempar error (mis. HTTP timeout setelah file tersimpan di server Google Drive),
+     *    lakukan satu kali rekonsiliasi pencarian file eksisting sebelum meneruskan error.
+     *
+     * @param  array<string, string>  $metadata
+     * @return array{gdrive_file_id: string, gdrive_view_url: ?string}|null
+     */
+    public function uploadFileIdempotent(
+        string $filePath,
+        string $mimeType,
+        string $originalName,
+        ?string $folderId,
+        string $idempotencyKey,
+        array $metadata = []
+    ): ?array {
+        $existing = $this->findFileByIdempotencyKey($idempotencyKey, $folderId);
+        if ($existing !== null) {
+            Log::info('[GDRIVE] File eksisting ditemukan melalui idempotency key; upload duplikat dilewati.', [
+                'file_id' => $existing['gdrive_file_id'],
+                'idempotency_key_prefix' => substr($idempotencyKey, 0, 12),
+            ]);
+
+            return $existing;
+        }
+
+        // Kompatibilitas dengan subclass test yang hanya meng-override uploadFile().
+        if (static::class !== self::class && ! isset($this->service)) {
+            return $this->uploadFile($filePath, $mimeType, $originalName, $folderId);
+        }
+
+        $targetFolder = $folderId ?? $this->folderId;
+        if (! $targetFolder) {
+            Log::warning('[GDRIVE] Folder ID belum dikonfigurasi (GOOGLE_DRIVE_FOLDER_ID)');
+
+            return null;
+        }
+
+        $appProperties = array_merge($metadata, [
+            self::IDEMPOTENCY_PROPERTY_KEY => $idempotencyKey,
+        ]);
+
+        try {
+            $file = new Google_Service_Drive_DriveFile;
+            $file->setName($originalName);
+            $file->setParents([$targetFolder]);
+            $file->setAppProperties($appProperties);
+
+            $result = $this->service->files->create(
+                $file,
+                [
+                    'data' => file_get_contents($filePath),
+                    'mimeType' => $mimeType,
+                    'uploadType' => 'multipart',
+                    'fields' => 'id, webViewLink, appProperties',
+                ]
+            );
+
+            Log::info('[GDRIVE] File uploaded successfully (private ACL, idempotent metadata)', [
+                'file_id' => $result->getId(),
+                'idempotency_key_prefix' => substr($idempotencyKey, 0, 12),
+            ]);
+
+            return [
+                'gdrive_file_id' => $result->getId(),
+                'gdrive_view_url' => $result->getWebViewLink(),
+            ];
+        } catch (Throwable $e) {
+            Log::warning('[GDRIVE] Upload gagal atau timeout; mencoba rekonsiliasi via idempotency key.', [
+                'idempotency_key_prefix' => substr($idempotencyKey, 0, 12),
+                'error' => $e->getMessage(),
+            ]);
+
+            $reconciled = $this->findFileByIdempotencyKey($idempotencyKey, $folderId);
+            if ($reconciled !== null) {
+                Log::info('[GDRIVE] Rekonsiliasi pasca-timeout berhasil menemukan file di Google Drive.', [
+                    'file_id' => $reconciled['gdrive_file_id'],
+                    'idempotency_key_prefix' => substr($idempotencyKey, 0, 12),
+                ]);
+
+                return $reconciled;
+            }
+
+            throw $e;
+        }
     }
 
     /**

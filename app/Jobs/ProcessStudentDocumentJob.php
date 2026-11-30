@@ -245,7 +245,9 @@ class ProcessStudentDocumentJob implements ShouldQueue
 
     private function dispatchGoogleDriveUploadIfNeeded(StudentDocument $document): bool
     {
-        $lock = Cache::lock('student_document:gdrive_dispatch:'.$document->id, 30);
+        $storeName = config('services.google_drive.lock_store');
+        $lockStore = is_string($storeName) && $storeName !== '' ? Cache::store($storeName) : Cache::store();
+        $lock = $lockStore->lock('student_document:gdrive_dispatch:'.$document->id, 30);
 
         try {
             $lock->block(5);

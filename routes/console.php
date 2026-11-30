@@ -16,3 +16,6 @@ Schedule::command('webhooks:process-outbox')->everyMinute()->withoutOverlapping(
 
 // Pembersihan berkala sesi import EMIS kedaluwarsa & retensi payload/metadata
 Schedule::command('emis:import-sessions:cleanup')->everyFiveMinutes()->withoutOverlapping(10);
+
+// Pemulihan berkala dokumen siswa yang tertahan pada status ai_completed (gagal dispatch GDrive)
+Schedule::command('documents:recover-stuck-gdrive')->everyFiveMinutes()->withoutOverlapping(10);
