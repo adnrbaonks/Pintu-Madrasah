@@ -8,10 +8,12 @@ use App\Services\EmisReconciliationService;
 use App\Services\FileCompressionService;
 use App\Services\GeminiVerificationService;
 use Illuminate\Bus\Queueable;
+use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Queue\SerializesModels;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
@@ -42,14 +44,21 @@ class ProcessStudentDocumentJob implements ShouldQueue
         $student = Student::findOrFail($document->student_id);
         $fullPath = Storage::disk('local')->path($this->filePath);
 
-        if ($this->isAlreadyProcessed($document)) {
+        if ($this->hasCompletedAiProcessing($document)) {
+            $dispatched = false;
+            if ($this->needsGoogleDriveDispatch($document)) {
+                $dispatched = $this->dispatchGoogleDriveUploadIfNeeded($document);
+            }
+
             if (is_file($fullPath)) {
                 @unlink($fullPath);
             }
 
-            Log::info('[JOB] Dokumen siswa sudah diproses AI sebelumnya; eksekusi ulang dilewati.', [
+            Log::info('[JOB] Dokumen siswa sudah menyelesaikan fase AI sebelumnya; pemrosesan AI dilewati.', [
                 'document_id' => $document->id,
                 'student_id' => $student->id,
+                'status' => $document->fresh()?->status,
+                'gdrive_dispatched' => $dispatched,
             ]);
 
             return;
@@ -57,7 +66,10 @@ class ProcessStudentDocumentJob implements ShouldQueue
 
         if (! file_exists($fullPath)) {
             Log::error('[JOB] File tidak ditemukan', ['path' => $fullPath]);
-            $document->update(['status' => 'failed', 'ai_verification_result' => ['error' => 'File tidak ditemukan']]);
+            $document->update([
+                'status' => StudentDocument::STATUS_FAILED,
+                'ai_verification_result' => ['error' => 'File tidak ditemukan'],
+            ]);
 
             return;
         }
@@ -96,7 +108,7 @@ class ProcessStudentDocumentJob implements ShouldQueue
                 ->lockForUpdate()
                 ->firstOrFail();
 
-            if ($this->isAlreadyProcessed($lockedDocument)) {
+            if ($this->hasCompletedAiProcessing($lockedDocument)) {
                 return [
                     'skipped' => true,
                     'verified' => (bool) $lockedDocument->is_verified_ai,
@@ -158,7 +170,7 @@ class ProcessStudentDocumentJob implements ShouldQueue
                 'file_size' => $this->fileSize,
                 'is_verified_ai' => $isVerified,
                 'ai_verification_result' => $aiResult,
-                'status' => 'pending', // Menunggu GDrive upload
+                'status' => StudentDocument::STATUS_AI_COMPLETED, // AI selesai; menunggu konfirmasi dispatch GDrive
             ]);
 
             return [
@@ -179,12 +191,14 @@ class ProcessStudentDocumentJob implements ShouldQueue
                     'fields_updated' => $transactionResult['fields_updated'],
                 ]);
             }
-
-            // 5. Dispatch background job untuk upload ke GDrive setelah transaksi DB commit
-            UploadToGoogleDriveJob::dispatch('student_document', $document->id);
         }
 
-        // 6. Hapus file sementara hanya setelah seluruh pembaruan DB dan dispatch GDrive berhasil
+        // 5. Dispatch background job untuk upload ke GDrive secara idempoten setelah transaksi DB commit.
+        // Status baru berubah dari 'ai_completed' -> 'pending' setelah dispatch berhasil agar kegagalan dispatch dapat di-retry.
+        $this->dispatchGoogleDriveUploadIfNeeded($document);
+
+        // 6. Hapus file sementara hanya setelah seluruh pembaruan DB dan dispatch GDrive berhasil.
+        // File arsip lokal (archives/student_document/{id}.{ext}) tetap dipertahankan untuk upload & retensi arsip.
         if (file_exists($fullPath)) {
             @unlink($fullPath);
         }
@@ -216,19 +230,76 @@ class ProcessStudentDocumentJob implements ShouldQueue
         ]);
 
         $document = StudentDocument::find($this->documentId);
-        if ($document && ! $this->isAlreadyProcessed($document)) {
+        if ($document && ! $this->hasCompletedAiProcessing($document)) {
             $document->update([
-                'status' => 'failed',
+                'status' => StudentDocument::STATUS_FAILED,
                 'ai_verification_result' => ['error' => $safeMessage],
             ]);
         }
     }
 
-    private function isAlreadyProcessed(StudentDocument $document): bool
+    protected function dispatchUploadJob(string $documentId): void
     {
-        return in_array($document->status, ['pending', 'completed'], true)
+        UploadToGoogleDriveJob::dispatch('student_document', $documentId);
+    }
+
+    private function dispatchGoogleDriveUploadIfNeeded(StudentDocument $document): bool
+    {
+        $lock = Cache::lock('student_document:gdrive_dispatch:'.$document->id, 30);
+
+        try {
+            $lock->block(5);
+        } catch (LockTimeoutException) {
+            Log::info('[JOB] Dispatch GDrive dokumen siswa sedang ditangani worker lain; dilewati.', [
+                'document_id' => $document->id,
+            ]);
+
+            return false;
+        }
+
+        try {
+            $freshDocument = StudentDocument::find($document->id);
+            if (! $freshDocument || ! $this->needsGoogleDriveDispatch($freshDocument)) {
+                return false;
+            }
+
+            $this->dispatchUploadJob($freshDocument->id);
+
+            // Conditional update: jangan menimpa status jika worker sync/async sudah memindahkan ke uploading/uploaded
+            StudentDocument::query()
+                ->whereKey($freshDocument->id)
+                ->where('status', StudentDocument::STATUS_AI_COMPLETED)
+                ->update(['status' => StudentDocument::STATUS_PENDING]);
+
+            return true;
+        } finally {
+            $lock->release();
+        }
+    }
+
+    private function hasCompletedAiProcessing(StudentDocument $document): bool
+    {
+        if (
+            in_array($document->status, [StudentDocument::STATUS_UPLOADING, StudentDocument::STATUS_UPLOADED], true)
+            || filled($document->gdrive_file_id)
+        ) {
+            return true;
+        }
+
+        return in_array($document->status, [
+            StudentDocument::STATUS_AI_COMPLETED,
+            StudentDocument::STATUS_PENDING,
+            StudentDocument::STATUS_COMPLETED,
+            StudentDocument::STATUS_VERIFIED,
+        ], true)
             && is_array($document->ai_verification_result)
             && ! array_key_exists('error', $document->ai_verification_result);
+    }
+
+    private function needsGoogleDriveDispatch(StudentDocument $document): bool
+    {
+        return $document->status === StudentDocument::STATUS_AI_COMPLETED
+            && blank($document->gdrive_file_id);
     }
 
     private function sanitizeExtractedStudentField(string $field, mixed $rawValue, string $studentId): ?string
