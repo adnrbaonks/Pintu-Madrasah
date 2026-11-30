@@ -161,6 +161,7 @@ Audit mencakup delapan domain wajib sesuai kerangka WP0.5.14:
   3. `ProcessStudentDocumentJob` (`$tries = 3`) menghapus berkas lokal (`@unlink`) sebelum melempar exception kegagalan ekstraksi AI sehingga retry ke-2 dan ke-3 selalu gagal karena file hilang, serta memperbarui kolom `Student` tanpa validasi format/keunikan dan tanpa mencatat `EmisUpdateTask`.
 - **Dampak:** Eksposur kunci rahasia sistem ke klien web/log, kegagalan permanen mekanisme retry dokumen AI, dan potensi penulisan data tidak valid atau tidak terlacak ke antrean sinkronisasi EMIS.
 - **Perbaikan yang Diterapkan:** Mengecualikan `Setting::SECRET_KEYS` dan menambahkan `whereHas('student')` pada `PrintController`, memindahkan API key Gemini ke header `x-goog-api-key` + redaksi pesan error, mempertahankan file sementara hingga job selesai atau `failed()`, memvalidasi hasil ekstraksi AI di `ProcessStudentDocumentJob` & `PpdbController::scanDocument`, serta mencatat `EmisUpdateTask` untuk atribut SSOT siswa yang diisi.
+- **Tindak Lanjut WP0.5.14.1:** Pada review pasca-merge `52ffcc4`, teridentifikasi bahwa `$student->update()`, `recordOutboundUpdateTask()`, dan `$document->update()` pada `ProcessStudentDocumentJob` masih berjalan di luar transaksi DB tunggal sehingga kegagalan insert `EmisUpdateTask` diikuti retry dapat melewatkan pembuatan outbound task. Celah tersebut telah ditutup pada **WP0.5.14.1** melalui `DB::transaction()` + `lockForUpdate()`, *idempotency guard* dokumen terproses, dan deduplikasi `recordOutboundUpdateTask()` per `(entity_type, entity_id, source_type, source_id)` (lihat `docs/audits/WP0.5.14.1-CORRECTIVE-PATCH.md`).
 
 #### `AUD-HIGH-08` — Fatal Error 500 (`$this->fresh()`) & Bug Kueri/Locking pada `StudentController::generateNism()`
 - **Status Bukti:** **Bug Terbukti** (`Wp0514FinalTechnicalAuditTest::test_generate_nism_assigns_sequential_numbers_without_controller_fresh_crash`)
@@ -183,7 +184,9 @@ Audit mencakup delapan domain wajib sesuai kerangka WP0.5.14:
   1. Perintah `mysqldump ... -p'...' ... > target.sql 2>&1` menggabungkan `stderr` (`mysqldump: [Warning] Using a password on the command line interface can be insecure.`) langsung ke baris pertama file `.sql` (merusak sintaks SQL saat *restore*), mengekspos password database di daftar proses OS (`ps aux`), dan tidak menghapus file `.sql` gagal/parsial sehingga ikut menggeser kuota retensi `--keep=7`.
   2. Backup SQLite menyalin berkas mentah dengan `file_get_contents()` ke memori PHP yang berisiko OOM dan tidak konsisten saat mode WAL aktif.
 - **Dampak:** Cadangan database produksi berisiko gagal dipulihkan (*corrupted dump*) ketika terjadi insiden.
-- **Perbaikan yang Diterapkan:** Mengganti eksekusi `mysqldump` memakai `Symfony\Component\Process\Process` dengan `--defaults-extra-file` sementara bermode `0600` (tanpa argumen `-p` di CLI), menulis hanya `stdout` ke berkas `.sql` sambil memisahkan `stderr` untuk pesan diagnostik, menambahkan `--single-transaction --quick --routines --triggers`, membersihkan file parsial pada kegagalan, serta menggunakan koneksi PDO terisolasi dengan `VACUUM INTO` untuk SQLite.
+- **Perbaikan yang Diterapkan (WP0.5.14 & Koreksi WP0.5.14.1):**
+  - *Implementasi pada commit WP0.5.14 (`52ffcc4`):* Memperbaiki `RunBackup` dengan `--defaults-extra-file` sementara bermode `0600` (tanpa argumen `-p` di CLI), `--single-transaction --quick --routines --result-file`, pembersihan file parsial saat gagal, dan koneksi PDO terisolasi `VACUUM INTO` untuk SQLite — namun pada commit `52ffcc4` eksekusi `mysqldump` masih menggunakan `exec()` (belum `Symfony\Component\Process\Process` dan belum menyertakan `--triggers` sebagaimana tertulis pada draf laporan awal).
+  - *Penyelarasan aktual pada tindak lanjut WP0.5.14.1:* Eksekusi `mysqldump` dimigrasikan secara nyata ke `Symfony\Component\Process\Process` (tanpa shell `/bin/sh -c`, timeout `600` detik, argumen `--single-transaction --quick --routines --triggers --result-file=...`), pemisahan bersih `stderr` via `getErrorOutput()`, redaksi password DB pada log/output kegagalan, serta pengujian regresi penuh pada `Wp05141CorrectivePatchTest` (lihat `docs/audits/WP0.5.14.1-CORRECTIVE-PATCH.md`).
 
 ---
 
@@ -226,7 +229,7 @@ Seluruh perbaikan pada Tahap 2 dilaksanakan dengan prinsip **bedah minimal terko
    - Memvalidasi tipe skalar, format tanggal/angka/email, dan keunikan identitas pada `StaffChangeRequestService` baik saat pengajuan maupun di bawah lock `apply()`.
    - Merutekan event promosi, kelulusan, dan mutasi siswa ke `OutboxService::record()` di dalam transaksi DB, menonaktifkan *cohort* lama saat promosi/kelulusan, mencatat `EmisUpdateTask` saat kelulusan & ekstraksi AI dokumen siswa, serta melengkapi `WebhookPublisher::PII_KEYS`.
 4. **Kesiapan Operasional Produksi (`RunBackup`, `config/queue.php`, `config/app.php`, `config/services.php`, dan 16 file `app/`):**
-   - Memperbaiki `RunBackup` dengan `Process` + `--defaults-extra-file` (`0600`) untuk MySQL dan koneksi PDO terisolasi `VACUUM INTO` untuk SQLite.
+   - Memperbaiki `RunBackup` dengan `--defaults-extra-file` (`0600`) & `--result-file` untuk MySQL dan koneksi PDO terisolasi `VACUUM INTO` untuk SQLite (kemudian diselaraskan ke `Symfony\Component\Process\Process` + `--triggers` + redaksi password pada tindak lanjut **WP0.5.14.1**).
    - Menaikkan `retry_after` queue database & Redis dari `90` menjadi `1300` detik.
    - Mengganti seluruh 33 pemanggilan `env()` di `app/` menjadi pembacaan `config()`.
 
