@@ -38,7 +38,8 @@ class UploadToGoogleDriveJob implements ShouldQueue
     public int $maxExceptions = 3;
 
     /**
-     * Harus lebih kecil dari default lock TTL (240s) dan lebih besar dari HTTP timeout (120s).
+     * Batas waktu eksekusi job. Lock TTL minimum dihitung dari timeout ini
+     * ditambah safety margin agar lock tidak kedaluwarsa sebelum job selesai.
      */
     public int $timeout = 210;
 
@@ -226,9 +227,14 @@ class UploadToGoogleDriveJob implements ShouldQueue
     {
         $httpTimeout = max(15, (int) config('services.google_drive.http_timeout', 120));
         $reconcileMaxSeconds = max(1, min(30, (int) config('services.google_drive.reconcile_max_total_seconds', 15)));
-        $configuredTtl = (int) config('services.google_drive.lock_ttl', 240);
+        $configuredTtl = max(1, (int) config('services.google_drive.lock_ttl', 240));
+        $jobTimeout = max(1, (int) $this->timeout);
 
-        return max($configuredTtl, $httpTimeout + $reconcileMaxSeconds + 60);
+        return max(
+            $configuredTtl,
+            $httpTimeout + $reconcileMaxSeconds + 60,
+            $jobTimeout + 30,
+        );
     }
 
     protected function lockRepository()

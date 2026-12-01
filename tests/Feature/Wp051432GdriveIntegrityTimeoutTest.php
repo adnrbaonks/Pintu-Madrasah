@@ -1000,4 +1000,108 @@ class Wp051432GdriveIntegrityTimeoutTest extends TestCase
         $this->assertNull($document->gdrive_file_id);
         $this->assertNotSame(StudentDocument::STATUS_UPLOADED, $document->status);
     }
+
+    // ──────────────────────────────────────────────────────────────────────────
+    // SCOPE C — LOCK TTL / JOB TIMEOUT ALIGNMENT (C1 – C8)
+    // ──────────────────────────────────────────────────────────────────────────
+
+    /**
+     * Jalankan resolveLockTtl() dengan konfigurasi terisolasi dan pulihkan
+     * konfigurasi semula agar tidak memengaruhi test lain.
+     */
+    private function resolveLockTtlForTest(
+        int $jobTimeout,
+        int $httpTimeout,
+        int $reconcileMaxSeconds,
+        int $configuredTtl
+    ): int {
+        $originalConfig = [
+            'services.google_drive.http_timeout' => config('services.google_drive.http_timeout'),
+            'services.google_drive.reconcile_max_total_seconds' => config('services.google_drive.reconcile_max_total_seconds'),
+            'services.google_drive.lock_ttl' => config('services.google_drive.lock_ttl'),
+        ];
+
+        config()->set('services.google_drive.http_timeout', $httpTimeout);
+        config()->set('services.google_drive.reconcile_max_total_seconds', $reconcileMaxSeconds);
+        config()->set('services.google_drive.lock_ttl', $configuredTtl);
+
+        try {
+            $job = new class('student_document', '1') extends UploadToGoogleDriveJob
+            {
+                public function exposeResolveLockTtl(): int
+                {
+                    return $this->resolveLockTtl();
+                }
+            };
+            $job->timeout = $jobTimeout;
+
+            return $job->exposeResolveLockTtl();
+        } finally {
+            config()->set($originalConfig);
+        }
+    }
+
+    private function assertResolvedLockTtl(
+        int $expected,
+        int $jobTimeout,
+        int $httpTimeout,
+        int $reconcileMaxSeconds,
+        int $configuredTtl
+    ): void {
+        $lockTtl = $this->resolveLockTtlForTest($jobTimeout, $httpTimeout, $reconcileMaxSeconds, $configuredTtl);
+
+        $effectiveJobTimeout = max(1, $jobTimeout);
+        $effectiveHttpTimeout = max(15, $httpTimeout);
+        $effectiveReconcileMaxSeconds = max(1, min(30, $reconcileMaxSeconds));
+        $effectiveConfiguredTtl = max(1, $configuredTtl);
+
+        $this->assertSame($expected, $lockTtl);
+        $this->assertGreaterThanOrEqual($effectiveJobTimeout + 30, $lockTtl);
+        $this->assertGreaterThanOrEqual(
+            $effectiveHttpTimeout + $effectiveReconcileMaxSeconds + 60,
+            $lockTtl
+        );
+        $this->assertGreaterThanOrEqual($effectiveConfiguredTtl, $lockTtl);
+    }
+
+    public function test_lock_ttl_c1_default_configuration_is_at_least_240_seconds(): void
+    {
+        $this->assertSame(210, (new UploadToGoogleDriveJob('student_document', '1'))->timeout);
+        $this->assertResolvedLockTtl(240, 210, 120, 15, 240);
+    }
+
+    public function test_lock_ttl_c2_honors_larger_configured_ttl(): void
+    {
+        $this->assertResolvedLockTtl(500, 210, 120, 15, 500);
+    }
+
+    public function test_lock_ttl_c3_uses_http_and_reconciliation_floor_when_configured_is_smaller(): void
+    {
+        $this->assertResolvedLockTtl(260, 150, 180, 20, 50);
+    }
+
+    public function test_lock_ttl_c4_uses_job_timeout_floor_when_configured_and_http_are_lower(): void
+    {
+        $this->assertResolvedLockTtl(240, 210, 120, 15, 100);
+    }
+
+    public function test_lock_ttl_c5_tracks_raised_job_timeout(): void
+    {
+        $this->assertResolvedLockTtl(330, 300, 120, 15, 240);
+    }
+
+    public function test_lock_ttl_c6_honors_configured_ttl_above_all_floors(): void
+    {
+        $this->assertResolvedLockTtl(500, 300, 180, 30, 500);
+    }
+
+    public function test_lock_ttl_c7_applies_minimums_for_invalid_low_configuration(): void
+    {
+        $this->assertResolvedLockTtl(76, 0, 0, 0, 0);
+    }
+
+    public function test_lock_ttl_c8_clamps_reconciliation_duration_to_upper_bound(): void
+    {
+        $this->assertResolvedLockTtl(210, 1, 120, 999, 1);
+    }
 }
