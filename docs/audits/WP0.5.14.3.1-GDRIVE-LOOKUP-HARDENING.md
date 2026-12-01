@@ -142,4 +142,20 @@ GOOGLE_DRIVE_RECONCILE_MAX_TOTAL_SECONDS=15
 - **Metadata Conflict (`metadata_conflict`, non-transient):** Kandidat yang memiliki `pintu_idempotency_key` cocok tetapi `pintu_doc_type` atau `pintu_doc_id` berbeda kini tidak lagi dilewati (`continue`) menuju `NOT_FOUND`, melainkan langsung mengembalikan `LOOKUP_ERROR` (`reason = 'metadata_conflict'`, `transient = false`) dan menghentikan upload (`0` HTTP POST).
 - **Hard Wall-Clock Deadline:** `reconcileAfterUploadFailure()` memakai monotonic clock (`hrtime`) dan membatasi `timeout` serta `connect_timeout` tiap HTTP lookup Guzzle melalui `withScopedHttpTimeout()` agar tidak pernah melebihi sisa waktu menuju deadline `GOOGLE_DRIVE_RECONCILE_MAX_TOTAL_SECONDS`.
 - **Sinkronisasi Lock TTL:** `UploadToGoogleDriveJob::resolveLockTtl()` menjaga batas bawah `max($configuredTtl, $httpTimeout + $reconcileMaxSeconds + 60)` (default `240`s).
-- **Verifikasi:** `tests/Feature/Wp051432GdriveIntegrityTimeoutTest.php` (10 skenario A1–A5, B1–B5).
+- **Verifikasi:** `tests/Feature/Wp051432GdriveIntegrityTimeoutTest.php` (20 skenario: A1–A5, B1–B5, A–J identitas metadata).
+
+## 11. Pembaruan WP0.5.14.3.2.1 (Missing Metadata Integrity Hardening)
+
+- **Metadata Wajib Lengkap (`metadata_incomplete`, non-transient):** `GoogleDriveService::classifyMetadataIntegrity()` mewajibkan `pintu_doc_type` dan `pintu_doc_id` tersedia dan tidak kosong pada setiap kandidat dengan `pintu_idempotency_key` yang cocok. Metadata yang hilang/kosong **bukan** kecocokan implisit dan tidak pernah menghasilkan `FOUND`.
+- **Reason Eksplisit:** `metadata_incomplete` untuk field identitas hilang/kosong; `metadata_conflict` untuk field tersedia tetapi berbeda. Keduanya `LOOKUP_ERROR` dengan `transient = false` dan menghentikan proses sebelum `files->create()`.
+- **Kontrak Tetap:** `uploadFile()`, `findFileByIdempotencyKey()`, tri-state lookup, Shared Drive, pencarian lintas folder, `appProperties` idempotency, retry/recovery, fencing token, distributed lock, dan proteksi status `uploaded` dipertahankan.
+
+| Kondisi kandidat (idempotency key cocok) | Hasil |
+|---|---|
+| `pintu_doc_type` dan `pintu_doc_id` lengkap serta sama dengan metadata yang diharapkan | `FOUND` |
+| `pintu_doc_type` atau `pintu_doc_id` tersedia tetapi berbeda | `LOOKUP_ERROR` / `metadata_conflict` |
+| `pintu_doc_type` atau `pintu_doc_id` hilang atau kosong | `LOOKUP_ERROR` / `metadata_incomplete` |
+| Pencarian berhasil dan tidak ada kandidat dengan idempotency key tersebut | `NOT_FOUND` |
+| Google Drive API error (timeout/jaringan/401/403/429/5xx/respons invalid) | `LOOKUP_ERROR` |
+
+File legacy yang tidak memiliki metadata identitas lengkap tidak boleh otomatis dianggap valid; file tersebut memerlukan investigasi atau rekonsiliasi metadata terpisah.

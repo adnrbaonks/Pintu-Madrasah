@@ -673,4 +673,331 @@ class Wp051432GdriveIntegrityTimeoutTest extends TestCase
         $this->assertSame(3, $this->countLookupRequests($history));
         $this->assertSame(1, $this->countUploadRequests($history));
     }
+
+    // ──────────────────────────────────────────────────────────────────────────
+    // SCOPE C — IDENTITY METADATA COMPLETENESS (A – J)
+    // ──────────────────────────────────────────────────────────────────────────
+
+    /**
+     * @param  array<string, string|int>  $appProperties
+     * @return array<string, mixed>
+     */
+    private function identityCandidate(string $fileId, string $key, array $appProperties): array
+    {
+        return [
+            'id' => $fileId,
+            'name' => 'identity-document.pdf',
+            'webViewLink' => 'https://drive.google.com/file/d/'.$fileId.'/view',
+            'appProperties' => array_merge([
+                GoogleDriveService::IDEMPOTENCY_PROPERTY_KEY => $key,
+            ], $appProperties),
+        ];
+    }
+
+    private function studentDocumentIdempotencyKey(StudentDocument $document): string
+    {
+        return (new GoogleDriveService)->buildIdempotencyKey('student_document', (string) $document->id);
+    }
+
+    /**
+     * @param  callable(StudentDocument): array<string, string|int>  $appProperties
+     */
+    private function assertInvalidIdentityMetadataScenario(
+        callable $appProperties,
+        string $expectedReason,
+        string $expectedField
+    ): void {
+        Storage::fake('local');
+
+        $document = $this->createStudentDocument();
+        $this->putLocalArchive($document);
+        $key = $this->studentDocumentIdempotencyKey($document);
+        $expectedMetadata = [
+            'pintu_doc_type' => 'student_document',
+            'pintu_doc_id' => $document->id,
+        ];
+        $candidate = $this->identityCandidate('gdrive-invalid-identity', $key, $appProperties($document));
+
+        $clock = 1000.0;
+
+        // 1) Lookup langsung wajib LOOKUP_ERROR (bukan FOUND/NOT_FOUND) tanpa HTTP POST.
+        $lookupHistory = [];
+        $lookupDrive = $this->makeClockControlledDriveService([
+            $this->jsonFilesResponse([$candidate]),
+        ], $lookupHistory, $clock);
+
+        $lookup = $lookupDrive->lookupFileByIdempotencyKey($key, 'active-folder-2026', $expectedMetadata);
+
+        $this->assertSame(GoogleDriveLookupResult::STATUS_LOOKUP_ERROR, $lookup->status);
+        $this->assertSame($expectedReason, $lookup->errorReason);
+        $this->assertFalse($lookup->transient);
+        $this->assertNull($lookup->gdriveFileId);
+        $this->assertSame(1, $this->countLookupRequests($lookupHistory));
+        $this->assertSame(0, $this->countUploadRequests($lookupHistory));
+
+        // 2) Alur job penuh wajib fail-closed dan tidak pernah mengirim HTTP POST upload.
+        $jobHistory = [];
+        $jobDrive = $this->makeClockControlledDriveService([
+            $this->jsonFilesResponse([$candidate]),
+            new Psr7Response(200, ['Content-Type' => 'application/json'], json_encode([
+                'id' => 'should-never-upload-invalid-identity',
+                'webViewLink' => 'https://drive.google.com/file/d/should-never-upload-invalid-identity/view',
+            ], JSON_THROW_ON_ERROR)),
+        ], $jobHistory, $clock);
+
+        try {
+            (new UploadToGoogleDriveJob('student_document', $document->id))->handle($jobDrive);
+            $this->fail('Metadata identitas tidak valid wajib melempar GoogleDriveLookupException.');
+        } catch (GoogleDriveLookupException $e) {
+            $this->assertSame($expectedReason, $e->reason());
+            $this->assertFalse($e->isTransient());
+            $this->assertStringContainsString($expectedField, $e->getMessage());
+        }
+
+        $this->assertSame(1, $this->countLookupRequests($jobHistory));
+        $this->assertSame(0, $this->countUploadRequests($jobHistory));
+
+        $document->refresh();
+        $this->assertNull($document->gdrive_file_id);
+        $this->assertNotSame(StudentDocument::STATUS_UPLOADED, $document->status);
+    }
+
+    public function test_identity_a_complete_metadata_match_returns_found_without_upload(): void
+    {
+        Storage::fake('local');
+
+        $document = $this->createStudentDocument();
+        $this->putLocalArchive($document);
+        $key = $this->studentDocumentIdempotencyKey($document);
+        $expectedMetadata = [
+            'pintu_doc_type' => 'student_document',
+            'pintu_doc_id' => $document->id,
+        ];
+        $candidate = $this->identityCandidate('gdrive-identity-complete', $key, $expectedMetadata);
+
+        $clock = 1000.0;
+        $history = [];
+        $drive = $this->makeClockControlledDriveService([
+            $this->jsonFilesResponse([$candidate]),
+        ], $history, $clock);
+
+        $lookup = $drive->lookupFileByIdempotencyKey($key, 'active-folder-2026', $expectedMetadata);
+
+        $this->assertSame(GoogleDriveLookupResult::STATUS_FOUND, $lookup->status);
+        $this->assertSame('gdrive-identity-complete', $lookup->gdriveFileId);
+        $this->assertSame(1, $this->countLookupRequests($history));
+        $this->assertSame(0, $this->countUploadRequests($history));
+
+        $jobHistory = [];
+        $jobDrive = $this->makeClockControlledDriveService([
+            $this->jsonFilesResponse([$candidate]),
+        ], $jobHistory, $clock);
+
+        (new UploadToGoogleDriveJob('student_document', $document->id))->handle($jobDrive);
+
+        $this->assertSame(1, $this->countLookupRequests($jobHistory));
+        $this->assertSame(0, $this->countUploadRequests($jobHistory));
+
+        $document->refresh();
+        $this->assertSame(StudentDocument::STATUS_UPLOADED, $document->status);
+        $this->assertSame('gdrive-identity-complete', $document->gdrive_file_id);
+    }
+
+    public function test_identity_b_missing_document_type_returns_metadata_incomplete_without_upload(): void
+    {
+        $this->assertInvalidIdentityMetadataScenario(
+            fn (StudentDocument $document): array => [
+                'pintu_doc_id' => $document->id,
+            ],
+            'metadata_incomplete',
+            'pintu_doc_type'
+        );
+    }
+
+    public function test_identity_c_missing_document_id_returns_metadata_incomplete_without_upload(): void
+    {
+        $this->assertInvalidIdentityMetadataScenario(
+            fn (): array => [
+                'pintu_doc_type' => 'student_document',
+            ],
+            'metadata_incomplete',
+            'pintu_doc_id'
+        );
+    }
+
+    public function test_identity_d_empty_document_type_returns_metadata_incomplete_without_upload(): void
+    {
+        $this->assertInvalidIdentityMetadataScenario(
+            fn (StudentDocument $document): array => [
+                'pintu_doc_type' => '',
+                'pintu_doc_id' => $document->id,
+            ],
+            'metadata_incomplete',
+            'pintu_doc_type'
+        );
+    }
+
+    public function test_identity_e_empty_document_id_returns_metadata_incomplete_without_upload(): void
+    {
+        $this->assertInvalidIdentityMetadataScenario(
+            fn (): array => [
+                'pintu_doc_type' => 'student_document',
+                'pintu_doc_id' => '',
+            ],
+            'metadata_incomplete',
+            'pintu_doc_id'
+        );
+    }
+
+    public function test_identity_f_different_document_type_returns_metadata_conflict_without_upload(): void
+    {
+        $this->assertInvalidIdentityMetadataScenario(
+            fn (StudentDocument $document): array => [
+                'pintu_doc_type' => 'staff_document',
+                'pintu_doc_id' => $document->id,
+            ],
+            'metadata_conflict',
+            'pintu_doc_type'
+        );
+    }
+
+    public function test_identity_g_different_document_id_returns_metadata_conflict_without_upload(): void
+    {
+        $this->assertInvalidIdentityMetadataScenario(
+            fn (): array => [
+                'pintu_doc_type' => 'student_document',
+                'pintu_doc_id' => 'different-document-id',
+            ],
+            'metadata_conflict',
+            'pintu_doc_id'
+        );
+    }
+
+    public function test_identity_h_truly_missing_candidate_returns_not_found_and_allows_single_upload(): void
+    {
+        Storage::fake('local');
+
+        $document = $this->createStudentDocument();
+        $this->putLocalArchive($document);
+        $key = $this->studentDocumentIdempotencyKey($document);
+        $expectedMetadata = [
+            'pintu_doc_type' => 'student_document',
+            'pintu_doc_id' => $document->id,
+        ];
+
+        $clock = 1000.0;
+        $lookupHistory = [];
+        $lookupDrive = $this->makeClockControlledDriveService([
+            $this->jsonFilesResponse([]),
+        ], $lookupHistory, $clock);
+
+        $lookup = $lookupDrive->lookupFileByIdempotencyKey($key, 'active-folder-2026', $expectedMetadata);
+
+        $this->assertSame(GoogleDriveLookupResult::STATUS_NOT_FOUND, $lookup->status);
+        $this->assertTrue($lookup->isNotFound());
+        $this->assertSame(0, $this->countUploadRequests($lookupHistory));
+
+        $jobHistory = [];
+        $jobDrive = $this->makeClockControlledDriveService([
+            $this->jsonFilesResponse([]),
+            new Psr7Response(200, ['Content-Type' => 'application/json'], json_encode([
+                'id' => 'gdrive-identity-created',
+                'webViewLink' => 'https://drive.google.com/file/d/gdrive-identity-created/view',
+            ], JSON_THROW_ON_ERROR)),
+        ], $jobHistory, $clock);
+
+        (new UploadToGoogleDriveJob('student_document', $document->id))->handle($jobDrive);
+
+        $this->assertSame(1, $this->countLookupRequests($jobHistory));
+        $this->assertSame(1, $this->countUploadRequests($jobHistory));
+
+        $document->refresh();
+        $this->assertSame(StudentDocument::STATUS_UPLOADED, $document->status);
+        $this->assertSame('gdrive-identity-created', $document->gdrive_file_id);
+    }
+
+    public function test_identity_i_lookup_api_error_remains_lookup_error_and_blocks_upload(): void
+    {
+        Storage::fake('local');
+
+        $document = $this->createStudentDocument();
+        $this->putLocalArchive($document);
+
+        $clock = 1000.0;
+        $history = [];
+        $drive = $this->makeClockControlledDriveService([
+            $this->jsonErrorResponse(503, 'Service Unavailable'),
+            new Psr7Response(200, ['Content-Type' => 'application/json'], json_encode([
+                'id' => 'should-never-upload-identity-error',
+                'webViewLink' => 'https://drive.google.com/file/d/should-never-upload-identity-error/view',
+            ], JSON_THROW_ON_ERROR)),
+        ], $history, $clock);
+
+        try {
+            (new UploadToGoogleDriveJob('student_document', $document->id))->handle($drive);
+            $this->fail('Lookup API error wajib melempar GoogleDriveLookupException.');
+        } catch (GoogleDriveLookupException $e) {
+            $this->assertSame('http_503', $e->reason());
+            $this->assertSame(503, $e->httpStatus());
+            $this->assertTrue($e->isTransient());
+        }
+
+        $this->assertSame(1, $this->countLookupRequests($history));
+        $this->assertSame(0, $this->countUploadRequests($history));
+
+        $document->refresh();
+        $this->assertNull($document->gdrive_file_id);
+        $this->assertNotSame(StudentDocument::STATUS_UPLOADED, $document->status);
+    }
+
+    public function test_identity_j_reconciliation_with_incomplete_metadata_blocks_second_upload(): void
+    {
+        Storage::fake('local');
+
+        config()->set('services.google_drive.reconcile_max_attempts', 3);
+        config()->set('services.google_drive.reconcile_max_total_seconds', 15);
+        config()->set('services.google_drive.reconcile_initial_delay_ms', 0);
+
+        $document = $this->createStudentDocument();
+        $this->putLocalArchive($document);
+        $key = $this->studentDocumentIdempotencyKey($document);
+
+        $incompleteCandidate = $this->identityCandidate('gdrive-reconcile-incomplete', $key, [
+            'pintu_doc_type' => 'student_document',
+            // pintu_doc_id sengaja tidak ada: metadata identitas tidak lengkap.
+        ]);
+
+        $clock = 1000.0;
+        $history = [];
+        $drive = $this->makeClockControlledDriveService([
+            // 1) Pre-upload lookup: benar-benar belum ada.
+            $this->jsonFilesResponse([]),
+            // 2) Upload ambigu: timeout sebelum respons diterima.
+            new ConnectException('cURL error 28: Operation timed out', new Psr7Request('POST', 'https://www.googleapis.com/upload/drive/v3/files')),
+            // 3) Rekonsiliasi menemukan idempotency key cocok tetapi metadata identitas tidak lengkap.
+            $this->jsonFilesResponse([$incompleteCandidate]),
+            // 4) Response cadangan: TIDAK BOLEH dipakai untuk upload kedua.
+            new Psr7Response(200, ['Content-Type' => 'application/json'], json_encode([
+                'id' => 'should-never-upload-identity-j',
+                'webViewLink' => 'https://drive.google.com/file/d/should-never-upload-identity-j/view',
+            ], JSON_THROW_ON_ERROR)),
+        ], $history, $clock);
+
+        try {
+            (new UploadToGoogleDriveJob('student_document', $document->id))->handle($drive);
+            $this->fail('Rekonsiliasi dengan metadata identitas tidak lengkap wajib melempar GoogleDriveLookupException.');
+        } catch (GoogleDriveLookupException $e) {
+            $this->assertSame('metadata_incomplete', $e->reason());
+            $this->assertFalse($e->isTransient());
+            $this->assertStringContainsString('pintu_doc_id', $e->getMessage());
+        }
+
+        // 1 lookup pra-upload + 1 lookup rekonsiliasi; hanya 1 POST upload (percobaan ambigu pertama).
+        $this->assertSame(2, $this->countLookupRequests($history));
+        $this->assertSame(1, $this->countUploadRequests($history), 'Tidak boleh ada upload kedua setelah metadata identitas tidak lengkap.');
+
+        $document->refresh();
+        $this->assertNull($document->gdrive_file_id);
+        $this->assertNotSame(StudentDocument::STATUS_UPLOADED, $document->status);
+    }
 }

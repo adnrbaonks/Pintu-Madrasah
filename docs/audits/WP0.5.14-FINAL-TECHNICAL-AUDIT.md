@@ -399,5 +399,20 @@ Fondasi monorepo inti **PINTU MADRASAH** kini stabil, terkunci sebagai SSOT prod
    - Dengan demikian satu siklus upload + rekonsiliasi maksimal `120 + 15 = 135` detik, tetap di bawah job timeout `210` detik dan lock TTL `240` detik (ditambah heartbeat lease `refreshLeaseIfOwned()` + fencing token).
 5. **Konfigurasi Produksi Wajib & Catatan Effectively-Once:**
    - Wajib menyetel `GOOGLE_DRIVE_LOCK_STORE=redis`, `GOOGLE_DRIVE_HTTP_CONNECT_TIMEOUT=15`, `GOOGLE_DRIVE_HTTP_TIMEOUT=120`, `GOOGLE_DRIVE_RECONCILE_MAX_ATTEMPTS=3`, `GOOGLE_DRIVE_RECONCILE_INITIAL_DELAY_MS=500`, `GOOGLE_DRIVE_RECONCILE_MAX_TOTAL_SECONDS=15`, `GOOGLE_DRIVE_LOCK_TTL=240`, `GOOGLE_DRIVE_RETRY_UNTIL_MINUTES=30`, serta `GOOGLE_DRIVE_SHARED_DRIVE_ID` bila memakai Shared Drive.
-   - Mekanisme ini memberikan jaminan **effectively-once** (bukan *exactly-once* absolut). File arsip lama yang diunggah sebelum penerapan metadata `appProperties.pintu_idempotency_key` tidak tercakup pencarian idempotency key dan memerlukan migrasi atau rekonsiliasi metadata terpisah apabila suatu saat perlu dipetakan ulang.
-   - Regresi dibuktikan oleh `tests/Feature/Wp051432GdriveIntegrityTimeoutTest.php` (10 skenario A1–A5 dan B1–B5).
+   - Mekanisme ini memberikan jaminan **effectively-once** (bukan *exactly-once* absolut). File arsip lama yang diunggah sebelum penerapan metadata identitas `appProperties` (`pintu_idempotency_key`, `pintu_doc_type`, `pintu_doc_id`) tidak dapat dibuktikan valid oleh lookup dan **tidak boleh otomatis dianggap sebagai file yang valid**; file legacy tersebut memerlukan investigasi atau rekonsiliasi metadata terpisah.
+   - Regresi dibuktikan oleh `tests/Feature/Wp051432GdriveIntegrityTimeoutTest.php` (20 skenario: A1–A5, B1–B5, dan A–J identitas metadata).
+6. **Addendum WP0.5.14.3.2.1 — Missing Metadata Integrity Hardening:**
+   - `GoogleDriveService::classifyMetadataIntegrity()` mewajibkan `pintu_doc_type` dan `pintu_doc_id` selalu tersedia dan tidak kosong pada setiap kandidat dengan `pintu_idempotency_key` yang cocok. Metadata yang hilang/kosong **bukan** kecocokan implisit dan tidak pernah menghasilkan `FOUND`.
+   - Reason dibedakan secara eksplisit: `metadata_incomplete` untuk metadata identitas hilang/kosong, dan `metadata_conflict` untuk metadata tersedia tetapi berbeda. Keduanya merupakan `LOOKUP_ERROR` dengan `transient = false`.
+   - `detectMetadataConflicts()` dan `matchesExpectedMetadata()` didelegasikan ke klasifikasi yang sama agar tidak ada jalur yang fail-open.
+
+   | Kondisi kandidat (idempotency key cocok) | Hasil |
+   |---|---|
+   | `pintu_doc_type` dan `pintu_doc_id` lengkap serta sama dengan metadata yang diharapkan | `FOUND` |
+   | `pintu_doc_type` atau `pintu_doc_id` tersedia tetapi berbeda | `LOOKUP_ERROR` / `metadata_conflict` |
+   | `pintu_doc_type` atau `pintu_doc_id` hilang atau kosong | `LOOKUP_ERROR` / `metadata_incomplete` |
+   | Pencarian berhasil dan tidak ada kandidat dengan idempotency key tersebut | `NOT_FOUND` |
+   | Google Drive API error (timeout/jaringan/401/403/429/5xx/respons invalid) | `LOOKUP_ERROR` |
+
+   - Semua kasus `metadata_conflict` dan `metadata_incomplete` menghentikan proses sebelum `files->create()`, sehingga jumlah HTTP POST upload = `0` (dan pada rekonsiliasi tidak ada upload kedua).
+   - File legacy tanpa metadata identitas lengkap tidak dianggap valid secara otomatis dan harus melalui investigasi/rekonsiliasi metadata terpisah.

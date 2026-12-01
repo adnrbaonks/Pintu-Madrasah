@@ -21,6 +21,13 @@ class GoogleDriveService
 {
     public const IDEMPOTENCY_PROPERTY_KEY = 'pintu_idempotency_key';
 
+    /**
+     * Field appProperties yang wajib membuktikan identitas dokumen.
+     *
+     * @var array<int, string>
+     */
+    public const IDENTITY_METADATA_FIELDS = ['pintu_doc_type', 'pintu_doc_id'];
+
     protected Google_Client $client;
 
     protected Google_Service_Drive $service;
@@ -86,7 +93,7 @@ class GoogleDriveService
      * - FOUND: file ditemukan dan appProperties cocok dengan identitas dokumen.
      * - NOT_FOUND: pencarian valid ke Google Drive berhasil dan file belum ada.
      * - LOOKUP_ERROR: timeout, jaringan, auth/rate-limit/server error, metadata_conflict,
-     *   atau respons tidak valid.
+     *   metadata_incomplete, atau respons tidak valid.
      *
      * Pencarian sengaja tidak membatasi `'<folderId>' in parents` agar file yang berada di
      * folder arsip tahun ajaran lama atau dipindahkan admin tetap ditemukan dalam ruang Drive
@@ -211,12 +218,17 @@ class GoogleDriveService
                     continue;
                 }
 
-                $conflictFields = $this->detectMetadataConflicts($normalizedProps, $expectedMetadata);
-                if ($conflictFields !== []) {
-                    Log::error('[GDRIVE] Konflik integritas metadata dokumen pada file dengan idempotency key yang sama (fail-closed).', [
+                $integrity = $this->classifyMetadataIntegrity($normalizedProps, $expectedMetadata);
+                if ($integrity['status'] !== 'ok') {
+                    $reason = $integrity['status'] === 'incomplete'
+                        ? 'metadata_incomplete'
+                        : 'metadata_conflict';
+
+                    Log::error('[GDRIVE] Metadata identitas dokumen tidak lengkap atau bertentangan pada file dengan idempotency key yang sama (fail-closed).', [
                         'candidate_file_id' => $fileId,
                         'idempotency_key_prefix' => substr($idempotencyKey, 0, 12),
-                        'conflict_fields' => $conflictFields,
+                        'reason' => $reason,
+                        'affected_fields' => $integrity['fields'],
                         'expected_doc_type' => $expectedMetadata['pintu_doc_type'] ?? null,
                         'stored_doc_type' => $normalizedProps['pintu_doc_type'] ?? null,
                         'expected_doc_id' => $expectedMetadata['pintu_doc_id'] ?? null,
@@ -224,11 +236,12 @@ class GoogleDriveService
                     ]);
 
                     return GoogleDriveLookupResult::error(
-                        reason: 'metadata_conflict',
+                        reason: $reason,
                         message: sprintf(
-                            'Google Drive metadata integrity conflict for idempotency key prefix %s (%s mismatch).',
+                            'Google Drive identity metadata %s for idempotency key prefix %s (%s).',
+                            $reason === 'metadata_incomplete' ? 'is missing or empty' : 'does not match the expected document',
                             substr($idempotencyKey, 0, 12),
-                            implode(', ', $conflictFields)
+                            implode(', ', $integrity['fields'])
                         ),
                         httpStatus: null,
                         transient: false,
@@ -270,7 +283,8 @@ class GoogleDriveService
      * Cari file yang sudah terunggah di Google Drive berdasarkan appProperties idempotency key.
      *
      * Mengembalikan array file saat FOUND, null saat NOT_FOUND yang terverifikasi,
-     * dan melempar GoogleDriveLookupException saat LOOKUP_ERROR (termasuk metadata_conflict).
+     * dan melempar GoogleDriveLookupException saat LOOKUP_ERROR (termasuk metadata_conflict
+     * dan metadata_incomplete).
      *
      * @return array{gdrive_file_id: string, gdrive_view_url: ?string}|null
      *
@@ -527,7 +541,53 @@ class GoogleDriveService
     }
 
     /**
-     * Kembalikan daftar field metadata identitas dokumen yang bertentangan dengan dokumen target.
+     * Klasifikasikan integritas metadata identitas dokumen pada appProperties.
+     *
+     * Ketersediaan kedua field identitas selalu diwajibkan. Metadata yang hilang atau
+     * kosong diklasifikasikan sebagai `incomplete` dan tidak pernah dianggap sebagai
+     * kecocokan implisit. Field yang tersedia namun berbeda dari nilai yang diharapkan
+     * diklasifikasikan sebagai `conflict`.
+     *
+     * @param  array<string, string>  $storedProps
+     * @param  array<string, string>  $expectedMetadata
+     * @return array{status: 'ok'|'incomplete'|'conflict', fields: array<int, string>}
+     */
+    protected function classifyMetadataIntegrity(array $storedProps, array $expectedMetadata): array
+    {
+        $incompleteFields = [];
+        $conflictFields = [];
+
+        foreach (self::IDENTITY_METADATA_FIELDS as $key) {
+            $storedValue = $storedProps[$key] ?? null;
+            $storedIsPresent = is_scalar($storedValue) && trim((string) $storedValue) !== '';
+
+            if (! $storedIsPresent) {
+                $incompleteFields[] = $key;
+
+                continue;
+            }
+
+            $expectedValue = $expectedMetadata[$key] ?? null;
+            $expectedIsPresent = is_scalar($expectedValue) && trim((string) $expectedValue) !== '';
+
+            if ($expectedIsPresent && ! hash_equals((string) $expectedValue, (string) $storedValue)) {
+                $conflictFields[] = $key;
+            }
+        }
+
+        if ($incompleteFields !== []) {
+            return ['status' => 'incomplete', 'fields' => $incompleteFields];
+        }
+
+        if ($conflictFields !== []) {
+            return ['status' => 'conflict', 'fields' => $conflictFields];
+        }
+
+        return ['status' => 'ok', 'fields' => []];
+    }
+
+    /**
+     * Kembalikan daftar field metadata identitas dokumen yang hilang, kosong, atau bertentangan.
      *
      * @param  array<string, string>  $storedProps
      * @param  array<string, string>  $expectedMetadata
@@ -535,30 +595,18 @@ class GoogleDriveService
      */
     protected function detectMetadataConflicts(array $storedProps, array $expectedMetadata): array
     {
-        $conflicts = [];
-
-        foreach (['pintu_doc_type', 'pintu_doc_id'] as $key) {
-            if (! isset($expectedMetadata[$key]) || $expectedMetadata[$key] === '') {
-                continue;
-            }
-
-            if (array_key_exists($key, $storedProps) && ! hash_equals((string) $expectedMetadata[$key], (string) $storedProps[$key])) {
-                $conflicts[] = $key;
-            }
-        }
-
-        return $conflicts;
+        return $this->classifyMetadataIntegrity($storedProps, $expectedMetadata)['fields'];
     }
 
     /**
-     * Pastikan metadata identitas dokumen pada appProperties tidak bertentangan dengan dokumen target.
+     * Pastikan metadata identitas dokumen lengkap dan (bila diharapkan) cocok.
      *
      * @param  array<string, string>  $storedProps
      * @param  array<string, string>  $expectedMetadata
      */
     protected function matchesExpectedMetadata(array $storedProps, array $expectedMetadata): bool
     {
-        return $this->detectMetadataConflicts($storedProps, $expectedMetadata) === [];
+        return $this->classifyMetadataIntegrity($storedProps, $expectedMetadata)['status'] === 'ok';
     }
 
     /**
