@@ -146,9 +146,10 @@ class GoogleDriveService
             $pageToken = null;
             $pagesFetched = 0;
             $seenPageTokens = [];
-            $lookupDeadline = $requestTimeout !== null
-                ? $this->monotonicNowSeconds() + max(0.05, $requestTimeout)
-                : null;
+            $lookupBudgetSeconds = $requestTimeout !== null
+                ? max(0.05, (float) $requestTimeout)
+                : max(0.05, min(300.0, (float) config('services.google_drive.lookup_max_total_seconds', 60)));
+            $lookupDeadline = $this->monotonicNowSeconds() + $lookupBudgetSeconds;
 
             while (true) {
                 if ($pagesFetched >= $maxPages) {
@@ -169,30 +170,27 @@ class GoogleDriveService
                     unset($params['pageToken']);
                 }
 
-                $pageTimeout = $requestTimeout;
+                $pageTimeout = $lookupBudgetSeconds;
                 $pageConnectTimeout = $connectTimeout;
-                if ($lookupDeadline !== null) {
-                    $remainingSeconds = $lookupDeadline - $this->monotonicNowSeconds();
-                    if ($remainingSeconds < 0.05) {
-                        return GoogleDriveLookupResult::error(
-                            reason: 'lookup_deadline_exceeded',
-                            message: 'Google Drive idempotency lookup deadline was exhausted before the next page could be checked.',
-                            httpStatus: null,
-                            transient: true,
-                        );
-                    }
 
-                    $pageTimeout = round(min((float) $requestTimeout, $remainingSeconds), 3);
-                    $pageConnectTimeout = round(min((float) ($connectTimeout ?? $pageTimeout), $pageTimeout), 3);
+                $remainingSeconds = $lookupDeadline - $this->monotonicNowSeconds();
+                if ($remainingSeconds < 0.05) {
+                    return GoogleDriveLookupResult::error(
+                        reason: 'lookup_deadline_exceeded',
+                        message: 'Google Drive idempotency lookup deadline was exhausted before the next page could be checked.',
+                        httpStatus: null,
+                        transient: true,
+                    );
                 }
 
-                $found = $pageTimeout !== null
-                    ? $this->withScopedHttpTimeout(
-                        $pageTimeout,
-                        $pageConnectTimeout ?? $pageTimeout,
-                        fn () => $this->service->files->listFiles($params)
-                    )
-                    : $this->service->files->listFiles($params);
+                $pageTimeout = round(min($lookupBudgetSeconds, $remainingSeconds), 3);
+                $pageConnectTimeout = round(min((float) ($connectTimeout ?? $pageTimeout), $pageTimeout), 3);
+
+                $found = $this->withScopedHttpTimeout(
+                    $pageTimeout,
+                    $pageConnectTimeout,
+                    fn () => $this->service->files->listFiles($params)
+                );
 
                 $pagesFetched++;
 

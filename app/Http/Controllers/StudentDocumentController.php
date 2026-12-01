@@ -58,6 +58,7 @@ class StudentDocumentController extends Controller
                 'gdrive_view_url' => null,
                 'ai_verification_result' => null,
                 'is_verified_ai' => false,
+                'upload_retries' => 0,
             ]
         );
 

@@ -54,6 +54,15 @@ class RecoverStuckStudentDocumentsCommand extends Command
             ->whereNull('gdrive_file_id')
             ->where('upload_retries', '>=', $maxAttempts);
 
+        $exhaustedCount = (clone $exhaustedQuery)->count();
+        $operatorDocumentIds = (clone $exhaustedQuery)
+            ->orderBy('updated_at')
+            ->orderBy('id')
+            ->limit(10)
+            ->pluck('id')
+            ->map(fn ($id) => (string) $id)
+            ->all();
+
         $stats = [
             'found' => $candidates->count(),
             'dispatched' => 0,
@@ -62,16 +71,15 @@ class RecoverStuckStudentDocumentsCommand extends Command
             'cooldown' => 0,
             'missing_archive' => 0,
             'failed' => 0,
-            'needs_operator' => 0,
-            'exhausted' => (clone $exhaustedQuery)->count(),
+            'needs_operator' => $exhaustedCount,
+            'newly_exhausted' => 0,
+            'exhausted' => $exhaustedCount,
             'reasons' => [],
             'stale_minutes' => $staleMinutes,
             'batch_size' => $batchSize,
             'max_attempts' => $maxAttempts,
             'cursor_wrapped' => $wrapped,
         ];
-
-        $operatorDocumentIds = [];
 
         foreach ($candidates as $candidate) {
             $dispatchLock = $cache->lock('student_document:gdrive_dispatch:'.$candidate->id, 30);
@@ -118,6 +126,7 @@ class RecoverStuckStudentDocumentsCommand extends Command
                     $attempts = $this->recordRecoveryFailure($fresh);
                     if ($attempts !== null && $attempts >= $maxAttempts) {
                         $stats['needs_operator']++;
+                        $stats['newly_exhausted']++;
                         $operatorDocumentIds[] = $fresh->id;
                     }
 
@@ -145,6 +154,7 @@ class RecoverStuckStudentDocumentsCommand extends Command
                 $attempts = $this->recordRecoveryFailure($candidate);
                 if ($attempts !== null && $attempts >= $maxAttempts) {
                     $stats['needs_operator']++;
+                    $stats['newly_exhausted']++;
                     $operatorDocumentIds[] = $candidate->id;
                 }
             } finally {
@@ -156,7 +166,7 @@ class RecoverStuckStudentDocumentsCommand extends Command
         $logContext = $stats;
         $logContext['operator_document_ids'] = array_slice(array_values(array_unique($operatorDocumentIds)), 0, 10);
 
-        if ($stats['failed'] > 0 || $stats['needs_operator'] > 0) {
+        if ($stats['failed'] > 0 || $stats['newly_exhausted'] > 0) {
             Log::warning('[RECOVERY] Siklus pemulihan dokumen ai_completed selesai dengan kegagalan yang perlu ditindaklanjuti.', $logContext);
         } else {
             Log::info('[RECOVERY] Siklus pemulihan dokumen ai_completed selesai.', $logContext);

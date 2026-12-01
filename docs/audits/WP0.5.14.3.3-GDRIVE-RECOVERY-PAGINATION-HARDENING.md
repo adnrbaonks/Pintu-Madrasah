@@ -94,7 +94,7 @@ File: `app/Services/GoogleDriveService.php`
   - `nextPageToken` non-string atau token berulang → `LOOKUP_ERROR` / `pagination_token_invalid` (non-transient).
   - Batas halaman tercapai saat masih ada `nextPageToken` → `LOOKUP_ERROR` / `pagination_limit_exceeded` (transient).
   - Error API pada halaman mana pun → `LOOKUP_ERROR` dengan reason HTTP/network yang sudah ada (`http_429`, `http_500`, `timeout`, dan seterusnya).
-- **Batas waktu internal:** bila lookup dipanggil dengan `requestTimeout` (jalur rekonsiliasi), setiap halaman dibatasi sisa deadline monotonic. Bila sisa waktu `< 0.05` detik, lookup berhenti dengan `LOOKUP_ERROR` / `lookup_deadline_exceeded` (transient) dan tidak pernah melanjutkan ke upload.
+- **Batas waktu total internal:** setiap lookup memiliki deadline monotonic total. Jalur rekonsiliasi memakai `requestTimeout` yang sudah ada; jalur pre-upload memakai `GOOGLE_DRIVE_LOOKUP_MAX_TOTAL_SECONDS` (default 60 detik, clamp efektif 0,05–300 detik). Setiap halaman dibatasi sisa deadline. Bila sisa waktu `< 0,05` detik, lookup berhenti dengan `LOOKUP_ERROR` / `lookup_deadline_exceeded` (transient) dan tidak pernah melanjutkan ke upload. Dengan demikian lookup tidak dapat berjalan `20 × 120` detik.
 - **Shared Drive dan lintas folder:** `supportsAllDrives`, `includeItemsFromAllDrives`, `corpora=drive`, dan `driveId` tetap dipertahankan. Tidak ada filter `in parents`.
 - **Kontrak publik:** signature `uploadFile()` dan `findFileByIdempotencyKey()` tidak berubah. `uploadFileIdempotent()` dan `reconcileAfterUploadFailure()` tetap memakai tri-state lookup dan tidak melakukan upload saat `LOOKUP_ERROR`.
 
@@ -110,6 +110,12 @@ File: `app/Services/GoogleDriveService.php`
 
 File legacy tanpa metadata identitas lengkap **tidak boleh** dianggap valid secara otomatis. File tersebut memerlukan investigasi atau rekonsiliasi metadata terpisah. Patch ini tidak melakukan migrasi metadata otomatis.
 
+### 4.4 Tindak lanjut review Qodo (PR #14)
+
+1. **Re-upload mereset `upload_retries`.** `StudentDocumentController::upload()` kini menyertakan `upload_retries => 0` ketika sebuah submission baru mengembalikan dokumen ke status `processing`. Tanpa ini, dokumen yang pernah mencapai batas retry akan langsung dikecualikan dari recovery pada submission berikutnya. Regresi: `test_recovery_11_reupload_resets_retry_counter_for_new_submission`.
+2. **ID dokumen exhausted tetap terlihat pada run berikutnya.** Command mengisi `operator_document_ids` dari query exhausted (maksimal 10, terurut `updated_at`, `id`), bukan hanya dari dokumen yang baru mencapai batas pada run tersebut. `needs_operator` adalah total exhausted; `newly_exhausted` adalah yang baru mencapai batas pada run ini. Regresi: `test_recovery_09_retry_exhausted_document_is_identifiable...` memeriksa run kedua tetap menampilkan ID.
+3. **Lookup pre-upload memiliki total budget.** `GOOGLE_DRIVE_LOOKUP_MAX_TOTAL_SECONDS` (default 60) membatasi seluruh pagination sebelum upload, sehingga worst-case pre-upload lookup tidak lagi `lookup_max_pages × http_timeout`. Regresi: `test_pagination_11_total_lookup_budget_prevents_unbounded_pre_upload_lookup` (1 GET, 0 POST, `lookup_deadline_exceeded`).
+
 ---
 
 ## 5. Keputusan Desain
@@ -120,7 +126,8 @@ File legacy tanpa metadata identitas lengkap **tidak boleh** dianggap valid seca
 4. **`DB::table()->increment()` untuk retry count.** Eloquent `increment()` memperbarui `updated_at`; itu akan merusak fairness cursor dan membuat dokumen yang gagal terlihat "baru". Query builder dipakai agar `updated_at` tidak berubah.
 5. **Batas halaman eksplisit.** Pagination tanpa batas tidak dapat diterima untuk scheduler/queue. Default 20 halaman × 100 file = 2.000 kandidat; batas ini cukup untuk ruang Drive madrasah dan tetap fail-closed bila terlampaui.
 6. **`FOUND` lebih awal.** Begitu identitas dokumen terbukti pada halaman mana pun, tidak perlu membaca halaman berikutnya. Ini mengurangi kuota dan latency tanpa mengorbankan integritas.
-7. **Tidak ada perubahan pada mekanisme lock/fencing.** Distributed lock, fencing token, conditional commit, dan proteksi status `uploaded` tetap seperti WP0.5.14.3.2.2.
+7. **Total lookup budget, bukan hanya per-request.** `GOOGLE_DRIVE_LOOKUP_MAX_TOTAL_SECONDS` membatasi seluruh pagination pre-upload. Ini menutup celah lock TTL: worst-case `lookup 60s + upload 120s + reconcile 15s = 195s`, masih di bawah job timeout `210s` dan lock TTL `240s`.
+8. **Tidak ada perubahan pada mekanisme lock/fencing.** Distributed lock, fencing token, conditional commit, dan proteksi status `uploaded` tetap seperti WP0.5.14.3.2.2.
 
 ---
 
@@ -139,6 +146,8 @@ GOOGLE_DRIVE_RECOVERY_MAX_COOLDOWN_SECONDS=3600
 # Pagination lookup idempotency Google Drive
 GOOGLE_DRIVE_LOOKUP_PAGE_SIZE=100
 GOOGLE_DRIVE_LOOKUP_MAX_PAGES=20
+# Total budget seluruh pagination lookup sebelum upload (detik, 0,05–300)
+GOOGLE_DRIVE_LOOKUP_MAX_TOTAL_SECONDS=60
 ```
 
 Nilai default sudah aman untuk produksi. `GOOGLE_DRIVE_LOCK_STORE=redis` tetap wajib agar cursor dan cooldown memakai cache Redis yang konsisten lintas worker.
@@ -151,9 +160,9 @@ Nilai default sudah aman untuk produksi. `GOOGLE_DRIVE_LOCK_STORE=redis` tetap w
 
 File: `tests/Feature/Wp051433GdriveRecoveryPaginationTest.php`
 
-**Hasil aktual:** `20 tests, 20 passed, 0 failed, 0 skipped, 94 assertions` (SQLite, ±7,6 detik).
+**Hasil aktual:** `22 tests, 22 passed, 0 failed, 0 skipped, 106 assertions` (SQLite, ±4,8 detik).
 
-#### Recovery (10 skenario)
+#### Recovery (11 skenario)
 
 | # | Skenario | Bukti utama |
 |---|---|---|
@@ -167,8 +176,9 @@ File: `tests/Feature/Wp051433GdriveRecoveryPaginationTest.php`
 | 8 | Satu dokumen gagal tidak menghentikan batch | Dokumen valid berikutnya tetap terdispatch. |
 | 9 | Dokumen exhausted dapat diidentifikasi operator | `upload_retries` mencapai batas; `needs_operator=1`; ID muncul di output; run berikutnya `exhausted=1`, tanpa queue. |
 | 10 | Invokasi command berulang idempoten | Hanya satu job yang dipush. |
+| 11 | Re-upload mereset counter retry | `upload_retries` kembali `0`, status `processing`, job AI dipush. |
 
-#### Pagination (10 skenario)
+#### Pagination (11 skenario)
 
 | # | Skenario | Bukti utama |
 |---|---|---|
@@ -182,17 +192,18 @@ File: `tests/Feature/Wp051433GdriveRecoveryPaginationTest.php`
 | 8 | Metadata conflict di halaman 2 | `metadata_conflict` non-transient, 0 POST. |
 | 9 | Tidak ada upload sebelum lookup selesai | File di halaman 2; 2 GET, 0 POST. |
 | 10 | Pagination Shared Drive | `corpora=drive`, `driveId`, `fields` memuat `nextPageToken`, request kedua memakai `pageToken=page-2`; 2 GET, 0 POST. |
+| 11 | Total budget lookup pre-upload | Clock dimajukan melewati budget; `lookup_deadline_exceeded`, 1 GET, 0 POST. |
 
 ### 7.2 Regression suite Google Drive
 
-- `Wp051433GdriveRecoveryPaginationTest` + `Wp051432GdriveIntegrityTimeoutTest` + `Wp051431GdriveLookupHardeningTest` + `Wp05143GdriveConcurrencyRecoveryTest` + `Wp05142GdriveDispatchRetryTest` + `Wp05141CorrectivePatchTest` + `GoogleDriveUploadTest`: **85 tests, 85 passed, 0 failed, 0 skipped, 621 assertions** (±54,9 detik).
+- `Wp051433GdriveRecoveryPaginationTest` + `Wp051432GdriveIntegrityTimeoutTest` + `Wp051431GdriveLookupHardeningTest` + `Wp05143GdriveConcurrencyRecoveryTest` + `Wp05142GdriveDispatchRetryTest` + `Wp05141CorrectivePatchTest` + `GoogleDriveUploadTest`: **87 tests, 87 passed, 0 failed, 0 skipped, 633 assertions** (±52,0 detik).
 
 ### 7.3 Full suite
 
 | Environment | Tests | Passed | Failed | Skipped | Assertions |
 |---|---:|---:|---:|---:|---:|
-| SQLite | 313 | 312 | 0 | 1 (opt-in benchmark) | 2.991 |
-| MySQL 8 + Redis 7 (`phpredis`, `QUEUE_CONNECTION=sync`) | 313 | 312 | 0 | 1 (opt-in benchmark) | 2.991 |
+| SQLite | 315 | 314 | 0 | 1 (opt-in benchmark) | 3.003 |
+| MySQL 8 + Redis 7 (`phpredis`, `QUEUE_CONNECTION=sync`) | 315 | 314 | 0 | 1 (opt-in benchmark) | 3.003 |
 | Redis Queue & Outbox (`QUEUE_CONNECTION=redis`) | 5 | 5 | 0 | 0 | 100 |
 
 ### 7.4 Gate lain
@@ -221,6 +232,7 @@ File: `tests/Feature/Wp051433GdriveRecoveryPaginationTest.php`
    - `missing_archive > 0` berarti arsip lokal tidak ditemukan; jangan menghapus data, lakukan investigasi storage.
    - `pagination_limit_exceeded` pada log lookup berarti kandidat melebihi batas halaman; jangan menaikkan batas tanpa audit volume.
 6. Jalankan `php artisan documents:recover-stuck-gdrive --batch=10` secara manual setelah deploy untuk verifikasi awal.
+7. Budget lookup default `60s` menghasilkan worst-case `60 + 120 + 15 = 195s`, masih di bawah job timeout `210s` dan lock TTL `240s`. Jika `GOOGLE_DRIVE_LOOKUP_MAX_TOTAL_SECONDS` dinaikkan, pastikan `GOOGLE_DRIVE_LOCK_TTL` dan job timeout tetap memiliki margin minimal 30–60 detik.
 
 ---
 
@@ -241,9 +253,10 @@ File: `tests/Feature/Wp051433GdriveRecoveryPaginationTest.php`
 1. **Kehilangan cache cursor/cooldown.** Cursor kembali ke awal dan cooldown hilang. Ini tidak menyebabkan duplikasi karena lock per-dokumen, update kondisional, dan status `uploaded` tetap menjadi pengaman, tetapi fairness sementara dapat menurun.
 2. **Batas halaman.** Jika suatu idempotency key benar-benar memiliki lebih dari `20 × 100` kandidat, lookup akan fail-closed dengan `pagination_limit_exceeded` dan tidak mengunggah. Operator harus menaikkan batas setelah audit atau membersihkan duplikat metadata.
 3. **Eventual consistency Google Drive.** File yang baru dibuat tetapi belum terindeks dapat tetap tidak terlihat pada seluruh halaman. Rekonsiliasi 3.2 tetap menangani kasus ini dengan deadline dan retry; jaminan tetap **effectively-once**, bukan *exactly-once* absolut.
-4. **Worker basi yang outlive lock.** Fencing token mencegah penimpaan status `uploaded`, tetapi secara teoretis worker yang benar-benar macet setelah lock kedaluwarsa masih dapat menyelesaikan upload remote. TTL lock 3.2.2 dan heartbeat sebelum operasi blocking memperkecil jendela ini; heartbeat tidak berjalan selama HTTP blocking.
-5. **Dokumen exhausted memerlukan tindakan operator.** Patch ini tidak memperbaiki arsip yang hilang atau metadata legacy secara otomatis; patch hanya menghentikan percobaan tak terbatas dan menandainya secara terstruktur.
-6. **Ketergantungan pada cache store yang konsisten.** Jika `GOOGLE_DRIVE_LOCK_STORE` tidak diarahkan ke Redis di produksi, cursor/cooldown dapat berbeda antar worker. Dokumentasi dan deployment mewajibkan Redis.
+4. **Total lookup budget 60 detik.** Jika Google Drive sangat lambat atau respons per halaman besar, lookup akan fail-closed dengan `lookup_deadline_exceeded` sebelum upload. Operator dapat menaikkan `GOOGLE_DRIVE_LOOKUP_MAX_TOTAL_SECONDS` (maksimum efektif 300) setelah mengevaluasi margin lock TTL.
+5. **Worker basi yang outlive lock.** Fencing token mencegah penimpaan status `uploaded`, tetapi secara teoretis worker yang benar-benar macet setelah lock kedaluwarsa masih dapat menyelesaikan upload remote. TTL lock 3.2.2 dan heartbeat sebelum operasi blocking memperkecil jendela ini; heartbeat tidak berjalan selama HTTP blocking.
+6. **Dokumen exhausted memerlukan tindakan operator.** Patch ini tidak memperbaiki arsip yang hilang atau metadata legacy secara otomatis; patch hanya menghentikan percobaan tak terbatas dan menandainya secara terstruktur.
+7. **Ketergantungan pada cache store yang konsisten.** Jika `GOOGLE_DRIVE_LOCK_STORE` tidak diarahkan ke Redis di produksi, cursor/cooldown dapat berbeda antar worker. Dokumentasi dan deployment mewajibkan Redis.
 
 ---
 

@@ -7,6 +7,7 @@ use App\Jobs\ProcessStudentDocumentJob;
 use App\Jobs\UploadToGoogleDriveJob;
 use App\Models\Student;
 use App\Models\StudentDocument;
+use App\Models\User;
 use App\Services\GoogleDriveService;
 use GuzzleHttp\Client as GuzzleClient;
 use GuzzleHttp\Handler\MockHandler;
@@ -14,6 +15,7 @@ use GuzzleHttp\HandlerStack;
 use GuzzleHttp\Middleware;
 use GuzzleHttp\Psr7\Response as Psr7Response;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
+use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
@@ -21,6 +23,7 @@ use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Storage;
 use Psr\Http\Message\RequestInterface;
 use RuntimeException;
+use Spatie\Permission\Models\Permission;
 use Tests\TestCase;
 use Throwable;
 
@@ -53,6 +56,7 @@ class Wp051433GdriveRecoveryPaginationTest extends TestCase
         config()->set('services.google_drive.reconcile_max_total_seconds', 15);
         config()->set('services.google_drive.lookup_page_size', 2);
         config()->set('services.google_drive.lookup_max_pages', 5);
+        config()->set('services.google_drive.lookup_max_total_seconds', 60);
 
         Cache::flush();
         Storage::fake('local');
@@ -279,7 +283,9 @@ class Wp051433GdriveRecoveryPaginationTest extends TestCase
         $second = $this->runRecovery(1);
 
         $this->assertStringContainsString('found=0', $second);
+        $this->assertStringContainsString('needs_operator=1', $second);
         $this->assertStringContainsString('exhausted=1', $second);
+        $this->assertStringContainsString($document->id, $second);
         Queue::assertNothingPushed();
     }
 
@@ -293,6 +299,35 @@ class Wp051433GdriveRecoveryPaginationTest extends TestCase
 
         $this->assertSame(StudentDocument::STATUS_PENDING, $document->fresh()->status);
         Queue::assertPushed(UploadToGoogleDriveJob::class, 1);
+    }
+
+    public function test_recovery_11_reupload_resets_retry_counter_for_new_submission(): void
+    {
+        $user = User::factory()->create();
+        $user->givePermissionTo(Permission::findOrCreate('edit_students', 'web'));
+
+        $student = Student::factory()->create();
+        $document = StudentDocument::create([
+            'student_id' => $student->id,
+            'document_type' => 'akta_kelahiran',
+            'status' => StudentDocument::STATUS_AI_COMPLETED,
+            'gdrive_file_id' => 'legacy-file-id',
+            'ai_verification_result' => ['match_score' => 90],
+            'upload_retries' => 5,
+        ]);
+
+        $response = $this->actingAs($user)->post('/students/'.$student->id.'/documents', [
+            'document_type' => 'akta_kelahiran',
+            'file' => UploadedFile::fake()->create('akta.pdf', 100, 'application/pdf'),
+        ]);
+
+        $response->assertOk();
+
+        $document->refresh();
+        $this->assertSame(0, (int) $document->upload_retries);
+        $this->assertSame(StudentDocument::STATUS_PROCESSING, $document->status);
+        $this->assertNull($document->gdrive_file_id);
+        Queue::assertPushed(ProcessStudentDocumentJob::class, 1);
     }
 
     // ─────────────────────────────────────────────────────────────────────
@@ -332,6 +367,55 @@ class Wp051433GdriveRecoveryPaginationTest extends TestCase
             public function resolveArchivePath(string $type, object $model): string
             {
                 return 'ARSIP_DIGITAL_MADRASAH/SISWA/2026-2027/VII-A/TEST';
+            }
+        };
+
+        $service->setHttpClient($guzzle);
+
+        return $service;
+    }
+
+    /**
+     * @param  array<int, Psr7Response|Throwable|callable>  $responses
+     * @param  array<int, array<string, mixed>>  $history
+     */
+    private function makeClockDriveService(array $responses, array &$history, float &$clockNow): GoogleDriveService
+    {
+        config()->set('services.google_drive.service_account_json', null);
+        config()->set('services.google_drive.client_id', null);
+        config()->set('services.google_drive.client_secret', null);
+        config()->set('services.google_drive.refresh_token', null);
+        config()->set('services.google_drive.folder_id', 'active-folder-2026');
+        config()->set('services.google_drive.shared_drive_id', null);
+
+        $mock = new MockHandler($responses);
+        $stack = HandlerStack::create($mock);
+        $stack->push(Middleware::history($history));
+        $guzzle = new GuzzleClient(['handler' => $stack]);
+
+        $service = new class('active-folder-2026', $clockNow) extends GoogleDriveService
+        {
+            private float $clockRef;
+
+            public function __construct(private ?string $forcedFolderId, float &$clockRef)
+            {
+                $this->clockRef = &$clockRef;
+                parent::__construct();
+            }
+
+            public function ensureFolderPath(string $path): ?string
+            {
+                return $this->forcedFolderId;
+            }
+
+            public function resolveArchivePath(string $type, object $model): string
+            {
+                return 'ARSIP_DIGITAL_MADRASAH/SISWA/2026-2027/VII-A/TEST';
+            }
+
+            protected function monotonicNowSeconds(): float
+            {
+                return $this->clockRef;
             }
         };
 
@@ -727,5 +811,33 @@ class Wp051433GdriveRecoveryPaginationTest extends TestCase
         $this->assertArrayNotHasKey('pageToken', $firstQuery);
         $this->assertSame('page-2', $secondQuery['pageToken']);
         $this->assertSame('shared-drive-123', $secondQuery['driveId']);
+    }
+
+    public function test_pagination_11_total_lookup_budget_prevents_unbounded_pre_upload_lookup(): void
+    {
+        config()->set('services.google_drive.lookup_max_total_seconds', 1);
+
+        $history = [];
+        $clockNow = 0.0;
+        $service = $this->makeClockDriveService([
+            function ($request) use (&$clockNow) {
+                $clockNow += 2.0;
+
+                return $this->jsonFilesResponse([], 'page-2');
+            },
+            $this->jsonFilesResponse([$this->driveFile('late-file')]),
+        ], $history, $clockNow);
+
+        $result = $service->lookupFileByIdempotencyKey(
+            self::IDEMPOTENCY_KEY,
+            'active-folder-2026',
+            $this->expectedMetadata()
+        );
+
+        $this->assertTrue($result->isError());
+        $this->assertSame('lookup_deadline_exceeded', $result->errorReason);
+        $this->assertTrue($result->transient);
+        $this->assertSame(1, $this->countLookupRequests($history));
+        $this->assertSame(0, $this->countUploadRequests($history));
     }
 }

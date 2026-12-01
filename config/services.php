@@ -70,6 +70,7 @@ return [
         'reconcile_max_total_seconds' => (int) env('GOOGLE_DRIVE_RECONCILE_MAX_TOTAL_SECONDS', 15),
         'lookup_page_size' => (int) env('GOOGLE_DRIVE_LOOKUP_PAGE_SIZE', 100),
         'lookup_max_pages' => (int) env('GOOGLE_DRIVE_LOOKUP_MAX_PAGES', 20),
+        'lookup_max_total_seconds' => (float) env('GOOGLE_DRIVE_LOOKUP_MAX_TOTAL_SECONDS', 60),
     ],
 
     'api_gateway' => [
