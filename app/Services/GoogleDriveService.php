@@ -125,10 +125,13 @@ class GoogleDriveService
                 $safeKey
             );
 
+            $maxPages = max(1, min(100, (int) config('services.google_drive.lookup_max_pages', 20)));
+            $pageSize = max(1, min(1000, (int) config('services.google_drive.lookup_page_size', 100)));
+
             $params = [
                 'q' => $query,
-                'fields' => 'files(id, name, webViewLink, parents, appProperties, createdTime)',
-                'pageSize' => 10,
+                'fields' => 'nextPageToken, files(id, name, webViewLink, parents, appProperties, createdTime)',
+                'pageSize' => $pageSize,
                 'orderBy' => 'createdTime asc',
                 'supportsAllDrives' => true,
                 'includeItemsFromAllDrives' => true,
@@ -140,124 +143,191 @@ class GoogleDriveService
                 $params['driveId'] = $sharedDriveId;
             }
 
-            $found = $requestTimeout !== null
-                ? $this->withScopedHttpTimeout(
-                    $requestTimeout,
-                    $connectTimeout ?? $requestTimeout,
-                    fn () => $this->service->files->listFiles($params)
-                )
-                : $this->service->files->listFiles($params);
+            $pageToken = null;
+            $pagesFetched = 0;
+            $seenPageTokens = [];
+            $lookupDeadline = $requestTimeout !== null
+                ? $this->monotonicNowSeconds() + max(0.05, $requestTimeout)
+                : null;
 
-            if (! ($found instanceof GoogleDriveFileList) && (! is_object($found) || ! method_exists($found, 'getFiles'))) {
-                return GoogleDriveLookupResult::error(
-                    reason: 'invalid_response',
-                    message: 'Google Drive lookup returned an invalid response object.',
-                    httpStatus: null,
-                    transient: true,
-                );
-            }
-
-            $files = $found->getFiles();
-            if (! is_array($files)) {
-                return GoogleDriveLookupResult::error(
-                    reason: 'invalid_response',
-                    message: 'Google Drive lookup returned a non-array file list.',
-                    httpStatus: null,
-                    transient: true,
-                );
-            }
-
-            if ($files === []) {
-                return GoogleDriveLookupResult::notFound();
-            }
-
-            foreach ($files as $candidate) {
-                if (! is_object($candidate) || ! method_exists($candidate, 'getId')) {
+            while (true) {
+                if ($pagesFetched >= $maxPages) {
                     return GoogleDriveLookupResult::error(
-                        reason: 'invalid_response',
-                        message: 'Google Drive lookup returned a malformed file entry.',
-                        httpStatus: null,
-                        transient: true,
-                    );
-                }
-
-                $fileId = $candidate->getId();
-                if (! is_string($fileId) || $fileId === '') {
-                    return GoogleDriveLookupResult::error(
-                        reason: 'invalid_response',
-                        message: 'Google Drive lookup returned a file entry without a valid ID.',
-                        httpStatus: null,
-                        transient: true,
-                    );
-                }
-
-                $rawProps = method_exists($candidate, 'getAppProperties') ? $candidate->getAppProperties() : null;
-                if (! is_array($rawProps)) {
-                    return GoogleDriveLookupResult::error(
-                        reason: 'invalid_response',
-                        message: 'Google Drive lookup response is missing appProperties metadata required for verification.',
-                        httpStatus: null,
-                        transient: true,
-                    );
-                }
-
-                $normalizedProps = [];
-                foreach ($rawProps as $k => $v) {
-                    if (is_string($k) && is_scalar($v)) {
-                        $normalizedProps[$k] = (string) $v;
-                    }
-                }
-
-                $storedKey = $normalizedProps[self::IDEMPOTENCY_PROPERTY_KEY] ?? null;
-                if (! is_string($storedKey) || ! hash_equals($idempotencyKey, $storedKey)) {
-                    Log::warning('[GDRIVE] Mengabaikan kandidat file dengan appProperties idempotency key tidak cocok.', [
-                        'candidate_file_id' => $fileId,
-                        'idempotency_key_prefix' => substr($idempotencyKey, 0, 12),
-                    ]);
-
-                    continue;
-                }
-
-                $integrity = $this->classifyMetadataIntegrity($normalizedProps, $expectedMetadata);
-                if ($integrity['status'] !== 'ok') {
-                    $reason = $integrity['status'] === 'incomplete'
-                        ? 'metadata_incomplete'
-                        : 'metadata_conflict';
-
-                    Log::error('[GDRIVE] Metadata identitas dokumen tidak lengkap atau bertentangan pada file dengan idempotency key yang sama (fail-closed).', [
-                        'candidate_file_id' => $fileId,
-                        'idempotency_key_prefix' => substr($idempotencyKey, 0, 12),
-                        'reason' => $reason,
-                        'affected_fields' => $integrity['fields'],
-                        'expected_doc_type' => $expectedMetadata['pintu_doc_type'] ?? null,
-                        'stored_doc_type' => $normalizedProps['pintu_doc_type'] ?? null,
-                        'expected_doc_id' => $expectedMetadata['pintu_doc_id'] ?? null,
-                        'stored_doc_id' => $normalizedProps['pintu_doc_id'] ?? null,
-                    ]);
-
-                    return GoogleDriveLookupResult::error(
-                        reason: $reason,
+                        reason: 'pagination_limit_exceeded',
                         message: sprintf(
-                            'Google Drive identity metadata %s for idempotency key prefix %s (%s).',
-                            $reason === 'metadata_incomplete' ? 'is missing or empty' : 'does not match the expected document',
-                            substr($idempotencyKey, 0, 12),
-                            implode(', ', $integrity['fields'])
+                            'Google Drive idempotency lookup stopped after %d page(s) while nextPageToken was still present; refusing to conclude NOT_FOUND or upload.',
+                            $pagesFetched
                         ),
+                        httpStatus: null,
+                        transient: true,
+                    );
+                }
+
+                if (is_string($pageToken) && $pageToken !== '') {
+                    $params['pageToken'] = $pageToken;
+                } else {
+                    unset($params['pageToken']);
+                }
+
+                $pageTimeout = $requestTimeout;
+                $pageConnectTimeout = $connectTimeout;
+                if ($lookupDeadline !== null) {
+                    $remainingSeconds = $lookupDeadline - $this->monotonicNowSeconds();
+                    if ($remainingSeconds < 0.05) {
+                        return GoogleDriveLookupResult::error(
+                            reason: 'lookup_deadline_exceeded',
+                            message: 'Google Drive idempotency lookup deadline was exhausted before the next page could be checked.',
+                            httpStatus: null,
+                            transient: true,
+                        );
+                    }
+
+                    $pageTimeout = round(min((float) $requestTimeout, $remainingSeconds), 3);
+                    $pageConnectTimeout = round(min((float) ($connectTimeout ?? $pageTimeout), $pageTimeout), 3);
+                }
+
+                $found = $pageTimeout !== null
+                    ? $this->withScopedHttpTimeout(
+                        $pageTimeout,
+                        $pageConnectTimeout ?? $pageTimeout,
+                        fn () => $this->service->files->listFiles($params)
+                    )
+                    : $this->service->files->listFiles($params);
+
+                $pagesFetched++;
+
+                if (! ($found instanceof GoogleDriveFileList) && (! is_object($found) || ! method_exists($found, 'getFiles'))) {
+                    return GoogleDriveLookupResult::error(
+                        reason: 'invalid_response',
+                        message: 'Google Drive lookup returned an invalid response object.',
+                        httpStatus: null,
+                        transient: true,
+                    );
+                }
+
+                $files = $found->getFiles();
+                if (! is_array($files)) {
+                    return GoogleDriveLookupResult::error(
+                        reason: 'invalid_response',
+                        message: 'Google Drive lookup returned a non-array file list.',
+                        httpStatus: null,
+                        transient: true,
+                    );
+                }
+
+                foreach ($files as $candidate) {
+                    if (! is_object($candidate) || ! method_exists($candidate, 'getId')) {
+                        return GoogleDriveLookupResult::error(
+                            reason: 'invalid_response',
+                            message: 'Google Drive lookup returned a malformed file entry.',
+                            httpStatus: null,
+                            transient: true,
+                        );
+                    }
+
+                    $fileId = $candidate->getId();
+                    if (! is_string($fileId) || $fileId === '') {
+                        return GoogleDriveLookupResult::error(
+                            reason: 'invalid_response',
+                            message: 'Google Drive lookup returned a file entry without a valid ID.',
+                            httpStatus: null,
+                            transient: true,
+                        );
+                    }
+
+                    $rawProps = method_exists($candidate, 'getAppProperties') ? $candidate->getAppProperties() : null;
+                    if (! is_array($rawProps)) {
+                        return GoogleDriveLookupResult::error(
+                            reason: 'invalid_response',
+                            message: 'Google Drive lookup response is missing appProperties metadata required for verification.',
+                            httpStatus: null,
+                            transient: true,
+                        );
+                    }
+
+                    $normalizedProps = [];
+                    foreach ($rawProps as $k => $v) {
+                        if (is_string($k) && is_scalar($v)) {
+                            $normalizedProps[$k] = (string) $v;
+                        }
+                    }
+
+                    $storedKey = $normalizedProps[self::IDEMPOTENCY_PROPERTY_KEY] ?? null;
+                    if (! is_string($storedKey) || ! hash_equals($idempotencyKey, $storedKey)) {
+                        Log::warning('[GDRIVE] Mengabaikan kandidat file dengan appProperties idempotency key tidak cocok.', [
+                            'candidate_file_id' => $fileId,
+                            'idempotency_key_prefix' => substr($idempotencyKey, 0, 12),
+                        ]);
+
+                        continue;
+                    }
+
+                    $integrity = $this->classifyMetadataIntegrity($normalizedProps, $expectedMetadata);
+                    if ($integrity['status'] !== 'ok') {
+                        $reason = $integrity['status'] === 'incomplete'
+                            ? 'metadata_incomplete'
+                            : 'metadata_conflict';
+
+                        Log::error('[GDRIVE] Metadata identitas dokumen tidak lengkap atau bertentangan pada file dengan idempotency key yang sama (fail-closed).', [
+                            'candidate_file_id' => $fileId,
+                            'idempotency_key_prefix' => substr($idempotencyKey, 0, 12),
+                            'reason' => $reason,
+                            'affected_fields' => $integrity['fields'],
+                            'expected_doc_type' => $expectedMetadata['pintu_doc_type'] ?? null,
+                            'stored_doc_type' => $normalizedProps['pintu_doc_type'] ?? null,
+                            'expected_doc_id' => $expectedMetadata['pintu_doc_id'] ?? null,
+                            'stored_doc_id' => $normalizedProps['pintu_doc_id'] ?? null,
+                        ]);
+
+                        return GoogleDriveLookupResult::error(
+                            reason: $reason,
+                            message: sprintf(
+                                'Google Drive identity metadata %s for idempotency key prefix %s (%s).',
+                                $reason === 'metadata_incomplete' ? 'is missing or empty' : 'does not match the expected document',
+                                substr($idempotencyKey, 0, 12),
+                                implode(', ', $integrity['fields'])
+                            ),
+                            httpStatus: null,
+                            transient: false,
+                        );
+                    }
+
+                    $viewUrl = method_exists($candidate, 'getWebViewLink') ? $candidate->getWebViewLink() : null;
+
+                    return GoogleDriveLookupResult::found(
+                        gdriveFileId: $fileId,
+                        gdriveViewUrl: is_string($viewUrl) ? $viewUrl : null,
+                        appProperties: $normalizedProps,
+                    );
+                }
+
+                $nextPageToken = method_exists($found, 'getNextPageToken') ? $found->getNextPageToken() : null;
+
+                if ($nextPageToken === null || $nextPageToken === '') {
+                    return GoogleDriveLookupResult::notFound();
+                }
+
+                if (! is_string($nextPageToken)) {
+                    return GoogleDriveLookupResult::error(
+                        reason: 'pagination_token_invalid',
+                        message: 'Google Drive lookup returned a non-string nextPageToken.',
                         httpStatus: null,
                         transient: false,
                     );
                 }
 
-                $viewUrl = method_exists($candidate, 'getWebViewLink') ? $candidate->getWebViewLink() : null;
+                if (isset($seenPageTokens[$nextPageToken])) {
+                    return GoogleDriveLookupResult::error(
+                        reason: 'pagination_token_invalid',
+                        message: 'Google Drive lookup returned a repeated nextPageToken; pagination cannot be completed confidently.',
+                        httpStatus: null,
+                        transient: false,
+                    );
+                }
 
-                return GoogleDriveLookupResult::found(
-                    gdriveFileId: $fileId,
-                    gdriveViewUrl: is_string($viewUrl) ? $viewUrl : null,
-                    appProperties: $normalizedProps,
-                );
+                $seenPageTokens[$nextPageToken] = true;
+                $pageToken = $nextPageToken;
             }
-
-            return GoogleDriveLookupResult::notFound();
         } catch (Throwable $e) {
             $classified = $this->classifyDriveException($e);
 

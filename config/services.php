@@ -62,9 +62,14 @@ return [
         'retry_until_minutes' => (int) env('GOOGLE_DRIVE_RETRY_UNTIL_MINUTES', 30),
         'recovery_stale_minutes' => (int) env('GOOGLE_DRIVE_RECOVERY_STALE_MINUTES', 5),
         'recovery_batch_size' => (int) env('GOOGLE_DRIVE_RECOVERY_BATCH_SIZE', 50),
+        'recovery_max_attempts' => (int) env('GOOGLE_DRIVE_RECOVERY_MAX_ATTEMPTS', 5),
+        'recovery_cooldown_seconds' => (int) env('GOOGLE_DRIVE_RECOVERY_COOLDOWN_SECONDS', 300),
+        'recovery_max_cooldown_seconds' => (int) env('GOOGLE_DRIVE_RECOVERY_MAX_COOLDOWN_SECONDS', 3600),
         'reconcile_max_attempts' => (int) env('GOOGLE_DRIVE_RECONCILE_MAX_ATTEMPTS', 3),
         'reconcile_initial_delay_ms' => (int) env('GOOGLE_DRIVE_RECONCILE_INITIAL_DELAY_MS', 500),
         'reconcile_max_total_seconds' => (int) env('GOOGLE_DRIVE_RECONCILE_MAX_TOTAL_SECONDS', 15),
+        'lookup_page_size' => (int) env('GOOGLE_DRIVE_LOOKUP_PAGE_SIZE', 100),
+        'lookup_max_pages' => (int) env('GOOGLE_DRIVE_LOOKUP_MAX_PAGES', 20),
     ],
 
     'api_gateway' => [

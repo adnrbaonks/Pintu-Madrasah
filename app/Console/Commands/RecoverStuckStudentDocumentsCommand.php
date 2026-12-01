@@ -6,12 +6,17 @@ use App\Jobs\UploadToGoogleDriveJob;
 use App\Models\StudentDocument;
 use Illuminate\Console\Command;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
 use Throwable;
 
 class RecoverStuckStudentDocumentsCommand extends Command
 {
+    private const CURSOR_CACHE_KEY = 'student_document:gdrive_recovery_cursor';
+
+    private const CURSOR_TTL_DAYS = 30;
+
     protected $signature = 'documents:recover-stuck-gdrive
         {--minutes= : Batas minimum menit dokumen tertahan pada status ai_completed}
         {--batch= : Jumlah maksimum dokumen yang diproses dalam satu siklus}';
@@ -30,41 +35,61 @@ class RecoverStuckStudentDocumentsCommand extends Command
             ? max(1, (int) $batchOption)
             : max(1, (int) config('services.google_drive.recovery_batch_size', 50));
 
+        $maxAttempts = max(1, min(20, (int) config('services.google_drive.recovery_max_attempts', 5)));
         $cutoff = now()->subMinutes($staleMinutes);
+        $cache = $this->lockRepository();
 
-        $candidates = StudentDocument::query()
+        $cursor = $this->readCursor($cache);
+        $wrapped = false;
+        $candidates = $this->fetchCandidates($cutoff, $maxAttempts, $cursor, $batchSize);
+
+        if ($candidates->isEmpty() && $cursor !== null) {
+            $cursor = null;
+            $wrapped = true;
+            $candidates = $this->fetchCandidates($cutoff, $maxAttempts, null, $batchSize);
+        }
+
+        $exhaustedQuery = StudentDocument::query()
             ->where('status', StudentDocument::STATUS_AI_COMPLETED)
             ->whereNull('gdrive_file_id')
-            ->where('updated_at', '<=', $cutoff)
-            ->orderBy('updated_at')
-            ->limit($batchSize)
-            ->get();
+            ->where('upload_retries', '>=', $maxAttempts);
 
         $stats = [
             'found' => $candidates->count(),
             'dispatched' => 0,
             'skipped' => 0,
+            'busy' => 0,
+            'cooldown' => 0,
+            'missing_archive' => 0,
             'failed' => 0,
+            'needs_operator' => 0,
+            'exhausted' => (clone $exhaustedQuery)->count(),
+            'reasons' => [],
             'stale_minutes' => $staleMinutes,
             'batch_size' => $batchSize,
+            'max_attempts' => $maxAttempts,
+            'cursor_wrapped' => $wrapped,
         ];
 
-        $lockStore = $this->lockRepository();
+        $operatorDocumentIds = [];
 
         foreach ($candidates as $candidate) {
-            $dispatchLock = $lockStore->lock('student_document:gdrive_dispatch:'.$candidate->id, 30);
+            $dispatchLock = $cache->lock('student_document:gdrive_dispatch:'.$candidate->id, 30);
 
             if (! $dispatchLock->get()) {
                 $stats['skipped']++;
+                $stats['busy']++;
+                $this->writeCursor($cache, $candidate);
 
                 continue;
             }
 
             try {
-                // Pastikan tidak sedang di-upload worker lain saat ini
-                $uploadProbe = $lockStore->lock(UploadToGoogleDriveJob::lockKey('student_document', $candidate->id), 5);
+                // Pastikan tidak sedang di-upload worker lain saat ini.
+                $uploadProbe = $cache->lock(UploadToGoogleDriveJob::lockKey('student_document', $candidate->id), 5);
                 if (! $uploadProbe->get()) {
                     $stats['skipped']++;
+                    $stats['busy']++;
 
                     continue;
                 }
@@ -77,13 +102,24 @@ class RecoverStuckStudentDocumentsCommand extends Command
                     continue;
                 }
 
+                if ($cache->has($this->cooldownKey($fresh->id))) {
+                    $stats['cooldown']++;
+                    $stats['skipped']++;
+
+                    continue;
+                }
+
                 $archivePath = $this->findStudentDocumentArchivePath($fresh);
                 if ($archivePath === null) {
+                    $stats['missing_archive']++;
                     $stats['failed']++;
-                    Log::error('[RECOVERY] Berkas arsip lokal tidak ditemukan untuk dokumen ai_completed; tidak dapat dijadwalkan ulang.', [
-                        'document_id' => $fresh->id,
-                        'student_id' => $fresh->student_id,
-                    ]);
+                    $stats['reasons']['missing_archive'] = ($stats['reasons']['missing_archive'] ?? 0) + 1;
+
+                    $attempts = $this->recordRecoveryFailure($fresh);
+                    if ($attempts !== null && $attempts >= $maxAttempts) {
+                        $stats['needs_operator']++;
+                        $operatorDocumentIds[] = $fresh->id;
+                    }
 
                     continue;
                 }
@@ -98,29 +134,50 @@ class RecoverStuckStudentDocumentsCommand extends Command
 
                 if ($updated > 0) {
                     $stats['dispatched']++;
+                    $cache->forget($this->cooldownKey($fresh->id));
                 } else {
                     $stats['skipped']++;
                 }
             } catch (Throwable $e) {
                 $stats['failed']++;
-                Log::error('[RECOVERY] Gagal menjadwalkan ulang upload Google Drive untuk dokumen ai_completed.', [
-                    'document_id' => $candidate->id,
-                    'error' => $e->getMessage(),
-                ]);
+                $stats['reasons']['dispatch_exception'] = ($stats['reasons']['dispatch_exception'] ?? 0) + 1;
+
+                $attempts = $this->recordRecoveryFailure($candidate);
+                if ($attempts !== null && $attempts >= $maxAttempts) {
+                    $stats['needs_operator']++;
+                    $operatorDocumentIds[] = $candidate->id;
+                }
             } finally {
                 $dispatchLock->release();
+                $this->writeCursor($cache, $candidate);
             }
         }
 
-        Log::info('[RECOVERY] Siklus pemulihan dokumen ai_completed selesai.', $stats);
+        $logContext = $stats;
+        $logContext['operator_document_ids'] = array_slice(array_values(array_unique($operatorDocumentIds)), 0, 10);
+
+        if ($stats['failed'] > 0 || $stats['needs_operator'] > 0) {
+            Log::warning('[RECOVERY] Siklus pemulihan dokumen ai_completed selesai dengan kegagalan yang perlu ditindaklanjuti.', $logContext);
+        } else {
+            Log::info('[RECOVERY] Siklus pemulihan dokumen ai_completed selesai.', $logContext);
+        }
 
         $this->info(sprintf(
-            'Pemulihan dokumen ai_completed selesai — found=%d, dispatched=%d, skipped=%d, failed=%d',
+            'Pemulihan dokumen ai_completed selesai — found=%d, dispatched=%d, skipped=%d, busy=%d, cooldown=%d, missing_archive=%d, failed=%d, needs_operator=%d, exhausted=%d',
             $stats['found'],
             $stats['dispatched'],
             $stats['skipped'],
-            $stats['failed']
+            $stats['busy'],
+            $stats['cooldown'],
+            $stats['missing_archive'],
+            $stats['failed'],
+            $stats['needs_operator'],
+            $stats['exhausted']
         ));
+
+        if ($logContext['operator_document_ids'] !== []) {
+            $this->line('Dokumen yang memerlukan investigasi operator: '.implode(', ', $logContext['operator_document_ids']));
+        }
 
         return self::SUCCESS;
     }
@@ -130,6 +187,103 @@ class RecoverStuckStudentDocumentsCommand extends Command
         $store = config('services.google_drive.lock_store');
 
         return is_string($store) && $store !== '' ? Cache::store($store) : Cache::store();
+    }
+
+    /**
+     * @return array{updated_at: string, id: string}|null
+     */
+    private function readCursor($cache): ?array
+    {
+        $cursor = $cache->get(self::CURSOR_CACHE_KEY);
+        if (
+            ! is_array($cursor)
+            || ! isset($cursor['updated_at'], $cursor['id'])
+            || ! is_string($cursor['updated_at'])
+            || $cursor['updated_at'] === ''
+            || ! is_scalar($cursor['id'])
+        ) {
+            return null;
+        }
+
+        return [
+            'updated_at' => $cursor['updated_at'],
+            'id' => (string) $cursor['id'],
+        ];
+    }
+
+    private function writeCursor($cache, StudentDocument $document): void
+    {
+        $cache->put(self::CURSOR_CACHE_KEY, [
+            'updated_at' => $document->updated_at?->toDateTimeString() ?? now()->toDateTimeString(),
+            'id' => (string) $document->id,
+        ], now()->addDays(self::CURSOR_TTL_DAYS));
+    }
+
+    private function fetchCandidates($cutoff, int $maxAttempts, ?array $cursor, int $batchSize)
+    {
+        $query = StudentDocument::query()
+            ->where('status', StudentDocument::STATUS_AI_COMPLETED)
+            ->whereNull('gdrive_file_id')
+            ->where('updated_at', '<=', $cutoff)
+            ->where(function ($query) use ($maxAttempts) {
+                $query->whereNull('upload_retries')
+                    ->orWhere('upload_retries', '<', $maxAttempts);
+            });
+
+        if ($cursor !== null) {
+            $query->where(function ($query) use ($cursor) {
+                $query->where('updated_at', '>', $cursor['updated_at'])
+                    ->orWhere(function ($query) use ($cursor) {
+                        $query->where('updated_at', $cursor['updated_at'])
+                            ->where('id', '>', $cursor['id']);
+                    });
+            });
+        }
+
+        return $query
+            ->orderBy('updated_at')
+            ->orderBy('id')
+            ->limit($batchSize)
+            ->get();
+    }
+
+    private function recordRecoveryFailure(StudentDocument $document): ?int
+    {
+        // Jangan menyentuh updated_at di sini: cooldown recovery dikelola eksplisit
+        // oleh cache agar kegagalan berulang tidak langsung kembali ke batch berikutnya.
+        $updated = DB::table('student_documents')
+            ->where('id', $document->id)
+            ->where('status', StudentDocument::STATUS_AI_COMPLETED)
+            ->whereNull('gdrive_file_id')
+            ->increment('upload_retries');
+
+        if ($updated === 0) {
+            return null;
+        }
+
+        $attempts = (int) StudentDocument::query()->whereKey($document->id)->value('upload_retries');
+        $this->applyRecoveryCooldown($document->id, $attempts);
+
+        return $attempts;
+    }
+
+    private function applyRecoveryCooldown(string $documentId, int $attempts): void
+    {
+        $baseSeconds = max(0, (int) config('services.google_drive.recovery_cooldown_seconds', 300));
+        if ($baseSeconds === 0) {
+            return;
+        }
+
+        $maxSeconds = max($baseSeconds, (int) config('services.google_drive.recovery_max_cooldown_seconds', 3600));
+        $exponent = min(10, max(0, $attempts - 1));
+        $cooldownSeconds = min($maxSeconds, $baseSeconds * (2 ** $exponent));
+
+        $this->lockRepository()->put($this->cooldownKey($documentId), true, $cooldownSeconds);
+    }
+
+    private function cooldownKey(string $documentId): string
+    {
+        return 'student_document:gdrive_recovery_cooldown:'.$documentId;
     }
 
     private function isEligibleForRecovery(StudentDocument $document): bool
