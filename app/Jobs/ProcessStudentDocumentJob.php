@@ -68,6 +68,8 @@ class ProcessStudentDocumentJob implements ShouldQueue
             Log::error('[JOB] File tidak ditemukan', ['path' => $fullPath]);
             $document->update([
                 'status' => StudentDocument::STATUS_FAILED,
+                'failure_stage' => StudentDocument::FAILURE_STAGE_AI,
+                'failure_reason' => StudentDocument::FAILURE_REASON_AI_FAILED,
                 'ai_verification_result' => ['error' => 'File tidak ditemukan'],
             ]);
 
@@ -171,6 +173,8 @@ class ProcessStudentDocumentJob implements ShouldQueue
                 'is_verified_ai' => $isVerified,
                 'ai_verification_result' => $aiResult,
                 'status' => StudentDocument::STATUS_AI_COMPLETED, // AI selesai; menunggu konfirmasi dispatch GDrive
+                'failure_stage' => null,
+                'failure_reason' => null,
             ]);
 
             return [
@@ -233,6 +237,8 @@ class ProcessStudentDocumentJob implements ShouldQueue
         if ($document && ! $this->hasCompletedAiProcessing($document)) {
             $document->update([
                 'status' => StudentDocument::STATUS_FAILED,
+                'failure_stage' => StudentDocument::FAILURE_STAGE_AI,
+                'failure_reason' => StudentDocument::FAILURE_REASON_AI_FAILED,
                 'ai_verification_result' => ['error' => $safeMessage],
             ]);
         }
@@ -265,13 +271,30 @@ class ProcessStudentDocumentJob implements ShouldQueue
                 return false;
             }
 
-            $this->dispatchUploadJob($freshDocument->id);
-
-            // Conditional update: jangan menimpa status jika worker sync/async sudah memindahkan ke uploading/uploaded
-            StudentDocument::query()
+            // Klaim kondisional sebelum dispatch: hanya satu pemanggil yang boleh
+            // mengirim job untuk dokumen ini. Jika dispatch gagal, klaim dibalik
+            // agar dokumen tetap dapat diproses ulang (C.3).
+            $claimed = StudentDocument::query()
                 ->whereKey($freshDocument->id)
                 ->where('status', StudentDocument::STATUS_AI_COMPLETED)
+                ->whereNull('gdrive_file_id')
                 ->update(['status' => StudentDocument::STATUS_PENDING]);
+
+            if ($claimed === 0) {
+                return false;
+            }
+
+            try {
+                $this->dispatchUploadJob($freshDocument->id);
+            } catch (\Throwable $e) {
+                StudentDocument::query()
+                    ->whereKey($freshDocument->id)
+                    ->where('status', StudentDocument::STATUS_PENDING)
+                    ->whereNull('gdrive_file_id')
+                    ->update(['status' => StudentDocument::STATUS_AI_COMPLETED]);
+
+                throw $e;
+            }
 
             return true;
         } finally {
