@@ -185,8 +185,12 @@ Skip pada full suite adalah `EmisReconciliationBenchmarkTest` yang opt-in via `E
 | `47031621882` | Build frontend assets | PASS |
 | `47031621882` | Tests (MySQL 8 + Redis) | PASS |
 | `47031621882` | Tests (SQLite) | **FAIL** — 14 test `RedisException: Connection refused` (root cause di F.4) |
+| `47034985477` | Validate & format | **PASS** |
+| `47034985477` | Build frontend assets | **PASS** |
+| `47034985477` | Tests (SQLite) | **PASS** — 339 passed, 7 skipped, 3.021 assertions (110 s) |
+| `47034985477` | Tests (MySQL 8 + Redis) | **PASS** — 345 passed, 1 skipped, 3.125 assertions (152 s) |
 
-Perbaikan konfigurasi diterapkan pada commit setelah run tersebut. Hasil run CI berikutnya dicatat pada bagian ini setelah selesai; status PASS tidak diklaim sebelum run aktual selesai.
+Run `47034985477` adalah run pertama setelah perbaikan konfigurasi lock store. Seluruh empat job PASS. Skip pada job SQLite adalah test yang memang membutuhkan Redis dan self-skip bila layanan tidak tersedia; test yang sama dijalankan pada job MySQL 8 + Redis (hanya benchmark opt-in yang tetap skip).
 
 ### F.4 CI Configuration Remediation (WP0.5.14.3.4.1)
 
@@ -281,7 +285,7 @@ Assertion perilaku lama (fairness batch, cooldown, `busy`, `missing_archive`, `n
 
 ## H. Final Recommendation
 
-**READY FOR FINAL REVIEW** setelah seluruh empat job CI pada run terbaru PASS.
+**READY FOR FINAL REVIEW.** Seluruh empat job CI pada run `47034985477` PASS: Validate & format, Build frontend assets, Tests (SQLite), dan Tests (MySQL 8 + Redis).
 
 Prasyarat merge tetap:
 
