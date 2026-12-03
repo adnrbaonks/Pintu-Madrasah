@@ -167,8 +167,8 @@ Index baru: `student_documents_status_failure_stage_index`.
 |---|---|
 | `Wp051434GdriveRemediationTest` (baru) | **31 test, 31 pass, 116 assertions** (±7,4 s) |
 | 8 suite Google Drive (`Wp051434` + 7 suite sebelumnya) | **118 test, 118 pass, 755 assertions** (±58 s) |
-| Full PHPUnit SQLite | **346 test, 345 pass, 0 fail, 1 skip, 3.125 assertions** (±201 s) |
-| Full PHPUnit MySQL 8 + Redis 7 (`phpredis`, `QUEUE_CONNECTION=sync`) | **346 test, 345 pass, 0 fail, 1 skip, 3.125 assertions** (±295 s) |
+| Full PHPUnit SQLite (lock store `array`, Redis tidak tersedia) | **346 test, 339 pass, 0 fail, 7 skip, 3.021 assertions** (±197 s) |
+| Full PHPUnit MySQL 8 + Redis 7 (`phpredis`, `QUEUE_CONNECTION=sync`, lock store `redis`) | **346 test, 345 pass, 0 fail, 1 skip, 3.125 assertions** (±295 s) |
 | Redis Queue & Outbox (`QUEUE_CONNECTION=redis`) | **5 test, 5 pass, 100 assertions** (±43 s) |
 | Pint `--test app config database routes tests bootstrap/app.php` | **PASS** |
 | `php artisan schedule:list` | **PASS** (recovery tiap 5 menit) |
@@ -179,7 +179,70 @@ Skip pada full suite adalah `EmisReconciliationBenchmarkTest` yang opt-in via `E
 
 ### F.2 CI
 
-Belum tersedia saat laporan ini ditulis; CI akan berjalan setelah branch di-push dan PR dibuka. Hasil CI aktual dicantumkan pada deskripsi PR, bukan diklaim di sini.
+| Run | Job | Hasil |
+|---|---|---|
+| `47031621882` | Validate & format | PASS |
+| `47031621882` | Build frontend assets | PASS |
+| `47031621882` | Tests (MySQL 8 + Redis) | PASS |
+| `47031621882` | Tests (SQLite) | **FAIL** — 14 test `RedisException: Connection refused` (root cause di F.4) |
+
+Perbaikan konfigurasi diterapkan pada commit setelah run tersebut. Hasil run CI berikutnya dicatat pada bagian ini setelah selesai; status PASS tidak diklaim sebelum run aktual selesai.
+
+### F.4 CI Configuration Remediation (WP0.5.14.3.4.1)
+
+#### Root cause
+
+CI run `47031621882` pada PR #15 gagal di job **Tests (SQLite)**: 14 test gagal dengan `RedisException: Connection refused`.
+
+Urutan penyebabnya:
+
+1. Workflow menyalin `.env.example` menjadi `.env` (`.github/workflows/ci.yml`, langkah `Prepare application`).
+2. `.env.example` memuat `GOOGLE_DRIVE_LOCK_STORE=redis` (ditambahkan pada remediasi C.8).
+3. `phpunit.xml` hanya menetapkan `CACHE_STORE=array`; `GOOGLE_DRIVE_LOCK_STORE` tidak ditetapkan, sehingga test mewarisi nilai `redis` dari `.env`.
+4. Job SQLite tidak menyediakan service Redis. Test yang tidak meng-override `services.google_drive.lock_store` (mis. `GoogleDriveUploadTest`, `Wp05141CorrectivePatchTest`) lalu mencoba membuka koneksi Redis dan gagal.
+
+Job MySQL 8 + Redis tidak terkena karena Redis tersedia, dan itu sebabnya job tersebut PASS.
+
+#### File konfigurasi yang berubah
+
+| File | Perubahan |
+|---|---|
+| `phpunit.xml` | Tambah `<env name="GOOGLE_DRIVE_LOCK_STORE" value="array"/>` — default seluruh test suite |
+| `.github/workflows/ci.yml` | Job `tests-sqlite`: `GOOGLE_DRIVE_LOCK_STORE: array`; job `tests-mysql`: `GOOGLE_DRIVE_LOCK_STORE: redis` |
+| `.env.example` | Komentar diperjelas: `redis` untuk staging/produksi multi-worker, `array` hanya untuk test/single-process lokal; tidak ada fallback otomatis |
+
+Tidak ada perubahan pada `config/services.php`, `config/cache.php`, kode aplikasi, atau migration.
+
+#### Mengapa konfigurasi ini benar
+
+- `array` adalah store cache in-process Laravel. Pada satu proses test, lock tetap bekerja (mutual exclusion antar-pemanggilan dalam proses) dan tidak memerlukan layanan eksternal.
+- `phpunit.xml` adalah konfigurasi test, bukan konfigurasi produksi. Nilai di sana tidak memengaruhi staging/produksi.
+- Job MySQL 8 + Redis menetapkan `GOOGLE_DRIVE_LOCK_STORE: redis` secara eksplisit, sehingga `UploadToGoogleDriveJob` dan test Redis (`test_redis_distributed_lock_and_safe_lease_extension_when_redis_available`) tetap diuji dengan Redis sungguhan, termasuk Lua compare-and-expire untuk perpanjangan lease.
+- Test yang membutuhkan Redis juga meng-override `services.google_drive.lock_store` sendiri dan melakukan probe; bila Redis tidak ada, test tersebut skip secara eksplisit (bukan gagal dan bukan dihapus).
+- Tidak ada fallback diam-diam dari Redis ke `array`: `config/services.php` tetap `env('GOOGLE_DRIVE_LOCK_STORE')`, dan bila kosong aplikasi memakai default cache store — sama seperti perilaku sebelum remediasi.
+
+#### Perbedaan konfigurasi SQLite vs MySQL + Redis
+
+| Aspek | Tests (SQLite) | Tests (MySQL 8 + Redis) |
+|---|---|---|
+| Database | SQLite `:memory:` | MySQL 8 |
+| `CACHE_STORE` | `array` (phpunit.xml) | `array` (workflow) |
+| `GOOGLE_DRIVE_LOCK_STORE` | `array` (workflow + phpunit.xml) | `redis` (workflow, menang atas default test) |
+| Redis | Tidak diperlukan; test Redis self-skip | Wajib; lock/fence/lease diuji nyata |
+| Tujuan | Logika aplikasi, recovery, pagination, versioning | Distributed locking, queue/outbox, kesetaraan MySQL |
+
+#### Lock Safety Assessment
+
+Perubahan ini **tidak mengurangi keamanan produksi**:
+
+1. **Produksi/staging tidak berubah.** `.env.staging.example` tetap `GOOGLE_DRIVE_LOCK_STORE=redis`; `.env.example` juga tetap `redis` agar deployment baru tidak jatuh ke `array` tanpa sadar.
+2. **Tidak ada fallback otomatis.** Bila `GOOGLE_DRIVE_LOCK_STORE` kosong, aplikasi memakai default cache store (perilaku lama), bukan `array` paksa.
+3. **Distributed lock tetap teruji.** Job MySQL 8 + Redis menjalankan seluruh suite dengan `lock_store=redis`, termasuk `UploadToGoogleDriveJob` (lock + fencing token + conditional commit), `ProcessStudentDocumentJob` (dispatch lock), dan `RecoverStuckStudentDocumentsCommand` (dispatch lock + cursor).
+4. **Atomic claim tetap teruji.** CAS `claimForDispatch()` berjalan di database nyata (MySQL) pada job tersebut.
+5. **`array` hanya untuk test/single-process.** Dokumentasi di `.env.example` menyatakan `array` tidak boleh dipakai pada deployment nyata. Lock `array` tidak menjamin mutual exclusion lintas proses, sehingga tidak digunakan pada job yang menguji distributed concurrency.
+6. **Test tidak dihapus/dilonggarkan.** Tidak ada test yang di-skip karena perubahan ini; skip yang tersisa adalah test yang memang self-skip ketika Redis tidak tersedia, dan test tersebut berjalan pada job MySQL + Redis.
+
+
 
 ### F.3 Catatan metodologi
 
@@ -211,14 +274,19 @@ Assertion perilaku lama (fairness batch, cooldown, `busy`, `missing_archive`, `n
 7. **Klaim `pending` tanpa `ai_verification_result`.** Dokumen pending yang tidak memiliki array hasil AI akan dilewati recovery (tidak dihitung operator). Tidak terjadi pada alur normal karena pending selalu berasal dari `ai_completed`.
 8. **Riwayat DB satu level.** DB hanya menyimpan pointer versi sebelumnya; versi lebih lama ada di Drive dan dapat diaudit melalui metadata. Jika audit DB multi-level diperlukan, tabel riwayat terpisah harus ditambahkan.
 9. **Uji konkurensi bukan proses paralel nyata.** CAS dan lock diuji pada level database/unit; tidak ada dua proses PHP terpisah. Dijelaskan agar tidak menyesatkan.
+10. **Lock `array` tidak setara Redis.** Pada job SQLite, lock hanya berlaku dalam satu proses. Ini memadai untuk test logika, tetapi bukan bukti distributed locking; bukti tersebut hanya ada pada job MySQL 8 + Redis.
+11. **Dokumentasi `.env.example`.** Developer yang menjalankan lebih dari satu worker lokal harus mengganti `GOOGLE_DRIVE_LOCK_STORE` ke `redis`/`database`; nilai default pada contoh tetap `redis` agar deployment tidak salah.
 
 ---
 
 ## H. Final Recommendation
 
-**READY FOR FINAL REVIEW** untuk PR remediasi ini, dengan dua prasyarat:
+**READY FOR FINAL REVIEW** setelah seluruh empat job CI pada run terbaru PASS.
+
+Prasyarat merge tetap:
 
 1. PR #13 harus ditinjau dan di-merge terlebih dahulu.
 2. Setelah #13 merged, branch ini di-rebase ke `main`, lalu CI dijalankan ulang dan hasilnya dilampirkan.
+3. PR #15 tetap DRAFT sampai final review selesai.
 
 Tidak ada temuan HIGH/MEDIUM dari audit yang tersisa tanpa perbaikan atau dokumentasi. C.1–C.8 berstatus FIXED dengan regression test; C.9–C.10 REVIEWED/FIXED. PR ini **belum** dinyatakan siap merge selama PR #13 masih terbuka.
