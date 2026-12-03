@@ -22,6 +22,12 @@ class GoogleDriveService
     public const IDEMPOTENCY_PROPERTY_KEY = 'pintu_idempotency_key';
 
     /**
+     * Properti versi submission. Hanya diverifikasi bila caller secara eksplisit
+     * meminta versi > 1, sehingga file legacy versi 1 tetap kompatibel.
+     */
+    public const VERSION_PROPERTY_KEY = 'pintu_doc_version';
+
+    /**
      * Field appProperties yang wajib membuktikan identitas dokumen.
      *
      * @var array<int, string>
@@ -81,11 +87,21 @@ class GoogleDriveService
     }
 
     /**
-     * Buat kunci idempotensi stabil berbasis tipe dan ID entitas (bukan nama file atau folder).
+     * Buat kunci idempotensi stabil berbasis tipe, ID entitas, dan versi submission.
+     *
+     * Versi 1 sengaja mempertahankan format legacy tanpa suffix agar file yang
+     * sudah terunggah sebelum fitur versioning tetap ditemukan. Versi 2 dan
+     * seterusnya memakai suffix `:v{n}` sehingga re-upload sah menghasilkan
+     * identitas upload baru, sementara retry pada versi yang sama tetap
+     * idempoten.
      */
-    public function buildIdempotencyKey(string $type, string $modelId): string
+    public function buildIdempotencyKey(string $type, string $modelId, ?int $version = null): string
     {
-        return hash('sha256', "pintu:{$type}:{$modelId}");
+        if ($version === null || $version <= 1) {
+            return hash('sha256', "pintu:{$type}:{$modelId}");
+        }
+
+        return hash('sha256', "pintu:{$type}:{$modelId}:v{$version}");
     }
 
     /**
@@ -334,12 +350,12 @@ class GoogleDriveService
                 'reason' => $classified['reason'],
                 'http_status' => $classified['http_status'],
                 'transient' => $classified['transient'],
-                'error' => $e->getMessage(),
+                'error' => $this->redactSensitive($e->getMessage()),
             ]);
 
             return GoogleDriveLookupResult::error(
                 reason: $classified['reason'],
-                message: 'Google Drive idempotency lookup failed ('.$classified['reason'].'): '.$e->getMessage(),
+                message: 'Google Drive idempotency lookup failed ('.$classified['reason'].'): '.$this->redactSensitive($e->getMessage()),
                 httpStatus: $classified['http_status'],
                 transient: $classified['transient'],
                 exception: $e,
@@ -459,7 +475,7 @@ class GoogleDriveService
                 'reason' => $uploadError['reason'],
                 'http_status' => $uploadError['http_status'],
                 'transient' => $uploadError['transient'],
-                'error' => $e->getMessage(),
+                'error' => $this->redactSensitive($e->getMessage()),
             ]);
 
             if (! $uploadError['transient']) {
@@ -643,6 +659,19 @@ class GoogleDriveService
             }
         }
 
+        $expectedVersion = $expectedMetadata[self::VERSION_PROPERTY_KEY] ?? null;
+        if ($expectedVersion !== null) {
+            $expectedVersion = trim((string) $expectedVersion);
+            $storedVersion = $storedProps[self::VERSION_PROPERTY_KEY] ?? null;
+            $storedVersion = is_scalar($storedVersion) ? trim((string) $storedVersion) : '';
+
+            // Versi hanya diverifikasi bila diminta eksplisit (versi > 1), sehingga
+            // file legacy versi 1 tanpa properti versi tetap kompatibel.
+            if ($expectedVersion !== '' && ($storedVersion === '' || ! hash_equals($expectedVersion, $storedVersion))) {
+                $conflictFields[] = self::VERSION_PROPERTY_KEY;
+            }
+        }
+
         if ($incompleteFields !== []) {
             return ['status' => 'incomplete', 'fields' => $incompleteFields];
         }
@@ -675,6 +704,27 @@ class GoogleDriveService
     protected function matchesExpectedMetadata(array $storedProps, array $expectedMetadata): bool
     {
         return $this->classifyMetadataIntegrity($storedProps, $expectedMetadata)['status'] === 'ok';
+    }
+
+    /**
+     * Redaksi nilai sensitif dari pesan exception pihak ketiga sebelum masuk log.
+     *
+     * Tidak menghilangkan reason/status teknis yang dibutuhkan debugging, tetapi
+     * mencegah API key, OAuth token, dan authorization header ikut tersimpan.
+     */
+    protected function redactSensitive(?string $message): string
+    {
+        $message = trim((string) $message);
+
+        $patterns = [
+            '/([?&](?:key|api_key|access_token|refresh_token|id_token|client_secret|code)=)[^&\s]+/i',
+            '/("(?:access_token|refresh_token|id_token|client_secret|api_key)"\s*:\s*")[^"]+/i',
+            '/(Bearer\s+)[A-Za-z0-9\-._~+\/]+=*/i',
+        ];
+
+        $message = preg_replace($patterns, '$1[REDACTED]', $message) ?? $message;
+
+        return mb_substr($message, 0, 300);
     }
 
     /**

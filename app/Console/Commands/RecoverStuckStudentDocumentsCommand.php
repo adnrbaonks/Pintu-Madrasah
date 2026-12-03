@@ -18,10 +18,10 @@ class RecoverStuckStudentDocumentsCommand extends Command
     private const CURSOR_TTL_DAYS = 30;
 
     protected $signature = 'documents:recover-stuck-gdrive
-        {--minutes= : Batas minimum menit dokumen tertahan pada status ai_completed}
+        {--minutes= : Batas minimum menit dokumen tertahan sebelum dianggap layak dipulihkan}
         {--batch= : Jumlah maksimum dokumen yang diproses dalam satu siklus}';
 
-    protected $description = 'Pulihkan dokumen siswa yang tertahan pada status ai_completed tanpa gdrive_file_id dengan menjadwalkan ulang UploadToGoogleDriveJob secara idempoten.';
+    protected $description = 'Pulihkan dokumen siswa yang tertahan pada status ai_completed/failed-drive/pending tanpa gdrive_file_id dengan menjadwalkan ulang UploadToGoogleDriveJob secara idempoten dan aman terhadap konkurensi.';
 
     public function handle(): int
     {
@@ -50,12 +50,39 @@ class RecoverStuckStudentDocumentsCommand extends Command
         }
 
         $exhaustedQuery = StudentDocument::query()
-            ->where('status', StudentDocument::STATUS_AI_COMPLETED)
             ->whereNull('gdrive_file_id')
-            ->where('upload_retries', '>=', $maxAttempts);
+            ->where(function ($query) use ($maxAttempts) {
+                $query->where(function ($attempts) use ($maxAttempts) {
+                    $attempts->where('upload_retries', '>=', $maxAttempts)
+                        ->orWhere('recovery_attempts', '>=', $maxAttempts);
+                });
+            });
 
         $exhaustedCount = (clone $exhaustedQuery)->count();
-        $operatorDocumentIds = (clone $exhaustedQuery)
+
+        $operatorQuery = StudentDocument::query()
+            ->whereNull('gdrive_file_id')
+            ->where(function ($query) use ($maxAttempts) {
+                $query->where(function ($exhausted) use ($maxAttempts) {
+                    $exhausted->whereIn('status', [
+                        StudentDocument::STATUS_AI_COMPLETED,
+                        StudentDocument::STATUS_PENDING,
+                        StudentDocument::STATUS_FAILED,
+                    ])->where(function ($attempts) use ($maxAttempts) {
+                        $attempts->where('upload_retries', '>=', $maxAttempts)
+                            ->orWhere('recovery_attempts', '>=', $maxAttempts);
+                    });
+                })->orWhere(function ($permanent) {
+                    $permanent->where('status', StudentDocument::STATUS_FAILED)
+                        ->where(function ($reason) {
+                            $reason->whereNull('failure_reason')
+                                ->orWhere('failure_reason', '!=', StudentDocument::FAILURE_REASON_DRIVE_TRANSIENT);
+                        });
+                });
+            });
+
+        $operatorCount = (clone $operatorQuery)->count();
+        $operatorDocumentIds = (clone $operatorQuery)
             ->orderBy('updated_at')
             ->orderBy('id')
             ->limit(10)
@@ -71,7 +98,8 @@ class RecoverStuckStudentDocumentsCommand extends Command
             'cooldown' => 0,
             'missing_archive' => 0,
             'failed' => 0,
-            'needs_operator' => $exhaustedCount,
+            'dispatch_failed' => 0,
+            'needs_operator' => $operatorCount,
             'newly_exhausted' => 0,
             'exhausted' => $exhaustedCount,
             'reasons' => [],
@@ -133,20 +161,44 @@ class RecoverStuckStudentDocumentsCommand extends Command
                     continue;
                 }
 
-                UploadToGoogleDriveJob::dispatch('student_document', $fresh->id);
+                $previousState = [
+                    'status' => $fresh->status,
+                    'failure_stage' => $fresh->failure_stage,
+                    'failure_reason' => $fresh->failure_reason,
+                ];
 
-                $updated = StudentDocument::query()
-                    ->whereKey($fresh->id)
-                    ->where('status', StudentDocument::STATUS_AI_COMPLETED)
-                    ->whereNull('gdrive_file_id')
-                    ->update(['status' => StudentDocument::STATUS_PENDING]);
+                // C.3 — klaim atomik SEBELUM dispatch. Hanya pemenang klaim yang
+                // boleh mengirim job; dua scheduler paralel tidak dapat
+                // mendispatch kandidat yang sama.
+                $claimed = $this->claimForDispatch($fresh, $maxAttempts);
 
-                if ($updated > 0) {
-                    $stats['dispatched']++;
-                    $cache->forget($this->cooldownKey($fresh->id));
-                } else {
+                if ($claimed === 0) {
                     $stats['skipped']++;
+
+                    continue;
                 }
+
+                try {
+                    UploadToGoogleDriveJob::dispatch('student_document', $fresh->id);
+                } catch (Throwable $e) {
+                    // Dispatch gagal: kembalikan state klaim agar dokumen tidak
+                    // tertahan sebagai pending palsu dan tetap dapat dipulihkan.
+                    $this->revertClaim($fresh->id, $previousState);
+                    $stats['dispatch_failed']++;
+                    $stats['failed']++;
+                    $stats['reasons']['dispatch_exception'] = ($stats['reasons']['dispatch_exception'] ?? 0) + 1;
+                    $this->applyRecoveryCooldown($fresh->id, 1);
+
+                    Log::warning('[RECOVERY] Dispatch job gagal setelah klaim; klaim dikembalikan.', [
+                        'document_id' => $fresh->id,
+                        'exception_class' => $e::class,
+                    ]);
+
+                    continue;
+                }
+
+                $stats['dispatched']++;
+                $cache->forget($this->cooldownKey($fresh->id));
             } catch (Throwable $e) {
                 $stats['failed']++;
                 $stats['reasons']['dispatch_exception'] = ($stats['reasons']['dispatch_exception'] ?? 0) + 1;
@@ -167,13 +219,13 @@ class RecoverStuckStudentDocumentsCommand extends Command
         $logContext['operator_document_ids'] = array_slice(array_values(array_unique($operatorDocumentIds)), 0, 10);
 
         if ($stats['failed'] > 0 || $stats['newly_exhausted'] > 0) {
-            Log::warning('[RECOVERY] Siklus pemulihan dokumen ai_completed selesai dengan kegagalan yang perlu ditindaklanjuti.', $logContext);
+            Log::warning('[RECOVERY] Siklus pemulihan dokumen selesai dengan kegagalan yang perlu ditindaklanjuti.', $logContext);
         } else {
-            Log::info('[RECOVERY] Siklus pemulihan dokumen ai_completed selesai.', $logContext);
+            Log::info('[RECOVERY] Siklus pemulihan dokumen selesai.', $logContext);
         }
 
         $this->info(sprintf(
-            'Pemulihan dokumen ai_completed selesai — found=%d, dispatched=%d, skipped=%d, busy=%d, cooldown=%d, missing_archive=%d, failed=%d, needs_operator=%d, exhausted=%d',
+            'Pemulihan dokumen selesai — found=%d, dispatched=%d, skipped=%d, busy=%d, cooldown=%d, missing_archive=%d, failed=%d, dispatch_failed=%d, needs_operator=%d, exhausted=%d',
             $stats['found'],
             $stats['dispatched'],
             $stats['skipped'],
@@ -181,6 +233,7 @@ class RecoverStuckStudentDocumentsCommand extends Command
             $stats['cooldown'],
             $stats['missing_archive'],
             $stats['failed'],
+            $stats['dispatch_failed'],
             $stats['needs_operator'],
             $stats['exhausted']
         ));
@@ -232,12 +285,26 @@ class RecoverStuckStudentDocumentsCommand extends Command
     private function fetchCandidates($cutoff, int $maxAttempts, ?array $cursor, int $batchSize)
     {
         $query = StudentDocument::query()
-            ->where('status', StudentDocument::STATUS_AI_COMPLETED)
             ->whereNull('gdrive_file_id')
             ->where('updated_at', '<=', $cutoff)
+            ->where(function ($query) {
+                $query->where('status', StudentDocument::STATUS_AI_COMPLETED)
+                    ->orWhere(function ($failed) {
+                        $failed->where('status', StudentDocument::STATUS_FAILED)
+                            ->where('failure_stage', StudentDocument::FAILURE_STAGE_DRIVE)
+                            ->where('failure_reason', StudentDocument::FAILURE_REASON_DRIVE_TRANSIENT);
+                    })
+                    // Reaper klaim: pending yang tidak pernah sampai ke worker karena
+                    // proses mati setelah klaim sebelum dispatch.
+                    ->orWhere('status', StudentDocument::STATUS_PENDING);
+            })
             ->where(function ($query) use ($maxAttempts) {
                 $query->whereNull('upload_retries')
                     ->orWhere('upload_retries', '<', $maxAttempts);
+            })
+            ->where(function ($query) use ($maxAttempts) {
+                $query->whereNull('recovery_attempts')
+                    ->orWhere('recovery_attempts', '<', $maxAttempts);
             });
 
         if ($cursor !== null) {
@@ -257,21 +324,85 @@ class RecoverStuckStudentDocumentsCommand extends Command
             ->get();
     }
 
+    /**
+     * Klaim kondisional: status diubah ke pending hanya jika dokumen masih
+     * eligible dan belum melewati batas percobaan. Mengembalikan jumlah baris
+     * yang diklaim (0 atau 1).
+     */
+    private function claimForDispatch(StudentDocument $document, int $maxAttempts): int
+    {
+        $query = DB::table('student_documents')
+            ->where('id', $document->id)
+            ->whereNull('gdrive_file_id')
+            // Compare-and-set terhadap state yang dibaca scheduler. Dua proses
+            // yang membaca state sama hanya boleh menghasilkan satu klaim.
+            ->whereIn('status', [
+                StudentDocument::STATUS_AI_COMPLETED,
+                StudentDocument::STATUS_PENDING,
+                StudentDocument::STATUS_FAILED,
+            ])
+            ->where('status', $document->status)
+            ->where('updated_at', $document->updated_at?->toDateTimeString())
+            ->where(function ($query) use ($maxAttempts) {
+                $query->whereNull('upload_retries')
+                    ->orWhere('upload_retries', '<', $maxAttempts);
+            })
+            ->where(function ($query) use ($maxAttempts) {
+                $query->whereNull('recovery_attempts')
+                    ->orWhere('recovery_attempts', '<', $maxAttempts);
+            });
+
+        if ($document->status === StudentDocument::STATUS_FAILED) {
+            $query->where('failure_stage', StudentDocument::FAILURE_STAGE_DRIVE)
+                ->where('failure_reason', StudentDocument::FAILURE_REASON_DRIVE_TRANSIENT);
+        }
+
+        return $query->update([
+            'status' => StudentDocument::STATUS_PENDING,
+            'failure_stage' => null,
+            'failure_reason' => null,
+            'updated_at' => now(),
+        ]);
+    }
+
+    /**
+     * @param  array{status: string, failure_stage: ?string, failure_reason: ?string}  $previousState
+     */
+    private function revertClaim(string $documentId, array $previousState): void
+    {
+        DB::table('student_documents')
+            ->where('id', $documentId)
+            ->where('status', StudentDocument::STATUS_PENDING)
+            ->whereNull('gdrive_file_id')
+            ->update([
+                'status' => $previousState['status'],
+                'failure_stage' => $previousState['failure_stage'],
+                'failure_reason' => $previousState['failure_reason'],
+                'updated_at' => now(),
+            ]);
+    }
+
     private function recordRecoveryFailure(StudentDocument $document): ?int
     {
         // Jangan menyentuh updated_at di sini: cooldown recovery dikelola eksplisit
         // oleh cache agar kegagalan berulang tidak langsung kembali ke batch berikutnya.
+        // Counter terpisah dari upload_retries agar percobaan upload aktual tidak
+        // tercampur dengan kegagalan pra-dispatch (C.4).
         $updated = DB::table('student_documents')
             ->where('id', $document->id)
-            ->where('status', StudentDocument::STATUS_AI_COMPLETED)
             ->whereNull('gdrive_file_id')
-            ->increment('upload_retries');
+            ->whereIn('status', [
+                StudentDocument::STATUS_AI_COMPLETED,
+                StudentDocument::STATUS_PENDING,
+                StudentDocument::STATUS_FAILED,
+            ])
+            ->increment('recovery_attempts');
 
         if ($updated === 0) {
             return null;
         }
 
-        $attempts = (int) StudentDocument::query()->whereKey($document->id)->value('upload_retries');
+        $attempts = (int) StudentDocument::query()->whereKey($document->id)->value('recovery_attempts');
         $this->applyRecoveryCooldown($document->id, $attempts);
 
         return $attempts;
@@ -298,10 +429,19 @@ class RecoverStuckStudentDocumentsCommand extends Command
 
     private function isEligibleForRecovery(StudentDocument $document): bool
     {
-        if ($document->status !== StudentDocument::STATUS_AI_COMPLETED || filled($document->gdrive_file_id)) {
+        if (filled($document->gdrive_file_id)) {
             return false;
         }
 
+        $statusEligible = $document->status === StudentDocument::STATUS_AI_COMPLETED
+            || $document->status === StudentDocument::STATUS_PENDING
+            || $document->isRecoverableUploadFailure();
+
+        if (! $statusEligible) {
+            return false;
+        }
+
+        // AI harus sudah selesai; recovery upload tidak boleh memicu ulang Gemini.
         return is_array($document->ai_verification_result)
             && ! array_key_exists('error', $document->ai_verification_result);
     }
