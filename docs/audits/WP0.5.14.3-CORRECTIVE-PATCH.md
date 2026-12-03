@@ -36,7 +36,7 @@ Pada audit terhadap implementasi WP0.5.14.2 (`37f73b0`), ditemukan empat celah r
    - `GOOGLE_DRIVE_HTTP_CONNECT_TIMEOUT` = `15` detik
    - `GOOGLE_DRIVE_HTTP_TIMEOUT` = `120` detik (diterapkan langsung ke `GuzzleHttp\Client` pada `Google_Client::setHttpClient()`)
    - `UploadToGoogleDriveJob::$timeout` = `210` detik (`> http_timeout`, `< lock_ttl`)
-   - `GOOGLE_DRIVE_LOCK_TTL` = `240` detik (dijaga secara dinamis minimal `http_timeout + 60` detik di `resolveLockTtl()`)
+   - `GOOGLE_DRIVE_LOCK_TTL` = `240` detik (dijaga secara dinamis minimal `max(configured_ttl, http_timeout + reconcile_max_total_seconds + 60, job_timeout + 30)` di `resolveLockTtl()`; lihat addendum WP0.5.14.3.2.2)
    - `GOOGLE_DRIVE_LOCK_STORE` = opsional (disarankan `redis` pada produksi multi-worker agar seluruh worker berbagi lock terdistribusi yang sama; default mengikuti `CACHE_STORE`).
 2. **Fencing Token & Heartbeat Perpanjangan Lock (`UploadToGoogleDriveJob`):**
    - Setiap eksekusi yang berhasil memperoleh lock `gdrive_upload:{type}:{modelId}` membuat UUID `$leaseToken` sebagai owner lock sekaligus menulis fencing token ke `gdrive_upload:fence:{type}:{modelId}` (TTL `lock_ttl + 300`).

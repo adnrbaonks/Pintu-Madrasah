@@ -374,3 +374,54 @@ Berdasarkan verifikasi menyeluruh atas kode sumber, skema database, kebijakan Da
 > **KEPUTUSAN AUDIT: LAYAK LANJUT (GO) KE WP0.6 — HYBRID ARCHITECTURE FOUNDATION.**
 
 Fondasi monorepo inti **PINTU MADRASAH** kini stabil, terkunci sebagai SSOT produksi yang tahan terhadap *overwrite* tidak sah maupun eskalasi hak istimewa, memiliki kontrak integrasi `/api/v1` dan *outbox* webhook yang andal untuk dikonsumsi aplikasi satelit, serta siap memasuki tahap **WP0.6 — Hybrid Architecture Foundation** setelah Pull Request WP0.5.14 ditinjau dan digabungkan ke `main`.
+
+---
+
+## 12. Addendum Pasca-Audit — WP0.5.14.3.2 (Google Drive Metadata Conflict & Reconciliation Timeout Hardening)
+
+*Baseline:* `a4bc764488abfea2a9a491443b66569dbebcf876` (pasca-merge PR #12 rangkaian WP0.5.14.1–WP0.5.14.3.1).
+
+1. **Integritas Metadata Conflict (`metadata_conflict` — Fail-Closed Non-Transient):**
+   - Pada `GoogleDriveService::lookupFileByIdempotencyKey()`, kandidat file yang memiliki `appProperties.pintu_idempotency_key` sama tetapi `pintu_doc_type` atau `pintu_doc_id` berbeda **tidak lagi dilewati (`continue`)** menuju `NOT_FOUND`.
+   - Kondisi tersebut kini dicatat sebagai `Log::error` (tanpa credential, token, atau PII) dan mengembalikan `GoogleDriveLookupResult::error(reason: 'metadata_conflict', transient: false)`.
+   - Baik `uploadFileIdempotent()` maupun `reconcileAfterUploadFailure()` langsung melempar `GoogleDriveLookupException` (`reason = 'metadata_conflict'`, `transient = false`) tanpa memanggil `files->create()`, sehingga tidak ada upload baru (`0` HTTP POST) yang dapat terjadi saat terjadi konflik identitas.
+2. **Tri-State Lookup (`FOUND` / `NOT_FOUND` / `LOOKUP_ERROR`):**
+   - **`FOUND`**: kandidat memiliki `pintu_idempotency_key`, `pintu_doc_type`, dan `pintu_doc_id` yang seluruhnya cocok; file dikembalikan dan upload baru tidak dijalankan.
+   - **`NOT_FOUND`**: panggilan API berhasil, respons valid, dan benar-benar tidak ada kandidat dengan `pintu_idempotency_key` tersebut; hanya status ini yang mengizinkan upload baru.
+   - **`LOOKUP_ERROR`**: mencakup kegagalan jaringan/timeout/HTTP 401/403/429/5xx, respons tidak valid, maupun konflik integritas (`metadata_conflict`); selalu bersifat *fail-closed* dan tidak pernah diperlakukan sebagai `NOT_FOUND`.
+3. **Hard Wall-Clock Deadline Berbasis Monotonic Clock pada Rekonsiliasi:**
+   - `GoogleDriveService::reconcileAfterUploadFailure()` menggunakan jam monotonik (`hrtime(true) / 1_000_000_000`) untuk menghitung deadline `deadline = start + reconcile_max_total_seconds`.
+   - Sebelum setiap HTTP lookup, sisa waktu (`remaining = deadline - now`) dihitung. Jika sisa waktu `< 0.05` detik atau jeda backoff melebihi deadline, rekonsiliasi berhenti tanpa memulai percobaan baru.
+   - Setiap request `files->listFiles()` dijalankan melalui `withScopedHttpTimeout()` yang mengklon sementara Guzzle client (mempertahankan `HandlerStack` & konfigurasi asli) dengan `timeout = min(http_timeout, remaining)` dan `connect_timeout = min(http_connect_timeout, timeout)`, lalu memulihkan client asli pada blok `finally`.
+   - Jika deadline habis tanpa konfirmasi `FOUND`, dilempar `GoogleDriveLookupException` (`reason = 'reconciliation_inconclusive'`, `transient = true`) agar retry/recovery queue yang ada menanganinya tanpa upload ulang langsung.
+4. **Keseimbangan Request Timeout, Job Timeout, dan Lock TTL:**
+   - Default produksi: `GOOGLE_DRIVE_HTTP_CONNECT_TIMEOUT=15`, `GOOGLE_DRIVE_HTTP_TIMEOUT=120`, `GOOGLE_DRIVE_RECONCILE_MAX_TOTAL_SECONDS=15`, `UploadToGoogleDriveJob::$timeout = 210` detik, `GOOGLE_DRIVE_LOCK_TTL=240` detik (`resolveLockTtl()` menegakkan batas bawah `max($configuredTtl, $httpTimeout + $reconcileMaxSeconds + 60, $jobTimeout + 30)`).
+   - Dengan demikian satu siklus upload + rekonsiliasi maksimal `120 + 15 = 135` detik, tetap di bawah job timeout `210` detik dan lock TTL `240` detik (ditambah heartbeat lease `refreshLeaseIfOwned()` + fencing token).
+5. **Konfigurasi Produksi Wajib & Catatan Effectively-Once:**
+   - Wajib menyetel `GOOGLE_DRIVE_LOCK_STORE=redis`, `GOOGLE_DRIVE_HTTP_CONNECT_TIMEOUT=15`, `GOOGLE_DRIVE_HTTP_TIMEOUT=120`, `GOOGLE_DRIVE_RECONCILE_MAX_ATTEMPTS=3`, `GOOGLE_DRIVE_RECONCILE_INITIAL_DELAY_MS=500`, `GOOGLE_DRIVE_RECONCILE_MAX_TOTAL_SECONDS=15`, `GOOGLE_DRIVE_LOCK_TTL=240`, `GOOGLE_DRIVE_RETRY_UNTIL_MINUTES=30`, serta `GOOGLE_DRIVE_SHARED_DRIVE_ID` bila memakai Shared Drive.
+   - Mekanisme ini memberikan jaminan **effectively-once** (bukan *exactly-once* absolut). File arsip lama yang diunggah sebelum penerapan metadata identitas `appProperties` (`pintu_idempotency_key`, `pintu_doc_type`, `pintu_doc_id`) tidak dapat dibuktikan valid oleh lookup dan **tidak boleh otomatis dianggap sebagai file yang valid**; file legacy tersebut memerlukan investigasi atau rekonsiliasi metadata terpisah.
+   - Regresi dibuktikan oleh `tests/Feature/Wp051432GdriveIntegrityTimeoutTest.php` (28 skenario: A1–A5, B1–B5, A–J identitas metadata, dan C1–C8 lock TTL).
+6. **Addendum WP0.5.14.3.2.1 — Missing Metadata Integrity Hardening:**
+   - `GoogleDriveService::classifyMetadataIntegrity()` mewajibkan `pintu_doc_type` dan `pintu_doc_id` selalu tersedia dan tidak kosong pada setiap kandidat dengan `pintu_idempotency_key` yang cocok. Metadata yang hilang/kosong **bukan** kecocokan implisit dan tidak pernah menghasilkan `FOUND`.
+   - Reason dibedakan secara eksplisit: `metadata_incomplete` untuk metadata identitas hilang/kosong, dan `metadata_conflict` untuk metadata tersedia tetapi berbeda. Keduanya merupakan `LOOKUP_ERROR` dengan `transient = false`.
+   - `detectMetadataConflicts()` dan `matchesExpectedMetadata()` didelegasikan ke klasifikasi yang sama agar tidak ada jalur yang fail-open.
+
+   | Kondisi kandidat (idempotency key cocok) | Hasil |
+   |---|---|
+   | `pintu_doc_type` dan `pintu_doc_id` lengkap serta sama dengan metadata yang diharapkan | `FOUND` |
+   | `pintu_doc_type` atau `pintu_doc_id` tersedia tetapi berbeda | `LOOKUP_ERROR` / `metadata_conflict` |
+   | `pintu_doc_type` atau `pintu_doc_id` hilang atau kosong | `LOOKUP_ERROR` / `metadata_incomplete` |
+   | Pencarian berhasil dan tidak ada kandidat dengan idempotency key tersebut | `NOT_FOUND` |
+   | Google Drive API error (timeout/jaringan/401/403/429/5xx/respons invalid) | `LOOKUP_ERROR` |
+
+   - Semua kasus `metadata_conflict` dan `metadata_incomplete` menghentikan proses sebelum `files->create()`, sehingga jumlah HTTP POST upload = `0` (dan pada rekonsiliasi tidak ada upload kedua).
+   - File legacy tanpa metadata identitas lengkap tidak dianggap valid secara otomatis dan harus melalui investigasi/rekonsiliasi metadata terpisah.
+
+7. **Addendum WP0.5.14.3.2.2 — Lock TTL / Job Timeout Alignment:**
+   - `UploadToGoogleDriveJob::resolveLockTtl()` menghitung TTL minimum dari tiga batas:
+     `max(max(1, $configuredTtl), max(15, $httpTimeout) + max(1, min(30, $reconcileMaxSeconds)) + 60, max(1, $jobTimeout) + 30)`.
+   - Batas pertama menghormati `GOOGLE_DRIVE_LOCK_TTL` yang lebih besar. Batas kedua menjamin lock bertahan melewati satu siklus HTTP upload + rekonsiliasi beserta margin `60` detik. Batas ketiga menjamin lock selalu lebih panjang daripada `UploadToGoogleDriveJob::$timeout` dengan margin `30` detik, termasuk bila job timeout dinaikkan.
+   - Contoh default: `http_timeout = 120`, `reconcile_max_total_seconds = 15`, `job_timeout = 210`, `configured_ttl = 240` menghasilkan `max(240, 195, 240) = 240` detik. Jika job timeout dinaikkan menjadi `300`, hasilnya `330` detik. Jika `configured_ttl = 500`, nilai tersebut tetap dihormati.
+   - Distributed lock, fencing token, pemeriksaan kepemilikan sebelum commit, dan pelepasan lock kondisional tetap menjadi mekanisme utama perlindungan worker. TTL yang lebih panjang mencegah lock kedaluwarsa terlalu cepat; fencing tetap mencegah worker basi menimpa hasil worker baru.
+   - Heartbeat `refreshLeaseIfOwned()` dijalankan sebelum `ensureFolderPath()` dan sebelum `uploadFileIdempotent()`, tetapi **tidak** dapat berjalan selama HTTP request blocking di dalam upload maupun rekonsiliasi. Karena itu formula TTL harus mencakup worst-case HTTP + rekonsiliasi + margin. Operator juga wajib memastikan timeout worker queue `>= UploadToGoogleDriveJob::$timeout`.
+   - Regresi dibuktikan oleh 8 skenario `C1–C8` pada `tests/Feature/Wp051432GdriveIntegrityTimeoutTest.php` (default, configured TTL lebih besar, batas HTTP + rekonsiliasi, batas job timeout, job timeout dinaikkan, configured TTL dominan, konfigurasi tidak valid/terlalu rendah, dan clamp rekonsiliasi maksimum).

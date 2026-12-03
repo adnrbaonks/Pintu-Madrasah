@@ -21,6 +21,13 @@ class GoogleDriveService
 {
     public const IDEMPOTENCY_PROPERTY_KEY = 'pintu_idempotency_key';
 
+    /**
+     * Field appProperties yang wajib membuktikan identitas dokumen.
+     *
+     * @var array<int, string>
+     */
+    public const IDENTITY_METADATA_FIELDS = ['pintu_doc_type', 'pintu_doc_id'];
+
     protected Google_Client $client;
 
     protected Google_Service_Drive $service;
@@ -85,7 +92,8 @@ class GoogleDriveService
      * Lookup idempotency lintas folder berbasis appProperties dengan 3 status eksplisit:
      * - FOUND: file ditemukan dan appProperties cocok dengan identitas dokumen.
      * - NOT_FOUND: pencarian valid ke Google Drive berhasil dan file belum ada.
-     * - LOOKUP_ERROR: timeout, jaringan, auth/rate-limit/server error, atau respons tidak valid.
+     * - LOOKUP_ERROR: timeout, jaringan, auth/rate-limit/server error, metadata_conflict,
+     *   metadata_incomplete, atau respons tidak valid.
      *
      * Pencarian sengaja tidak membatasi `'<folderId>' in parents` agar file yang berada di
      * folder arsip tahun ajaran lama atau dipindahkan admin tetap ditemukan dalam ruang Drive
@@ -96,7 +104,9 @@ class GoogleDriveService
     public function lookupFileByIdempotencyKey(
         string $idempotencyKey,
         ?string $folderId = null,
-        array $expectedMetadata = []
+        array $expectedMetadata = [],
+        ?float $requestTimeout = null,
+        ?float $connectTimeout = null
     ): GoogleDriveLookupResult {
         if (! isset($this->service)) {
             return GoogleDriveLookupResult::error(
@@ -130,7 +140,13 @@ class GoogleDriveService
                 $params['driveId'] = $sharedDriveId;
             }
 
-            $found = $this->service->files->listFiles($params);
+            $found = $requestTimeout !== null
+                ? $this->withScopedHttpTimeout(
+                    $requestTimeout,
+                    $connectTimeout ?? $requestTimeout,
+                    fn () => $this->service->files->listFiles($params)
+                )
+                : $this->service->files->listFiles($params);
 
             if (! ($found instanceof GoogleDriveFileList) && (! is_object($found) || ! method_exists($found, 'getFiles'))) {
                 return GoogleDriveLookupResult::error(
@@ -202,13 +218,34 @@ class GoogleDriveService
                     continue;
                 }
 
-                if (! $this->matchesExpectedMetadata($normalizedProps, $expectedMetadata)) {
-                    Log::warning('[GDRIVE] Mengabaikan kandidat file karena metadata dokumen tidak cocok.', [
+                $integrity = $this->classifyMetadataIntegrity($normalizedProps, $expectedMetadata);
+                if ($integrity['status'] !== 'ok') {
+                    $reason = $integrity['status'] === 'incomplete'
+                        ? 'metadata_incomplete'
+                        : 'metadata_conflict';
+
+                    Log::error('[GDRIVE] Metadata identitas dokumen tidak lengkap atau bertentangan pada file dengan idempotency key yang sama (fail-closed).', [
                         'candidate_file_id' => $fileId,
                         'idempotency_key_prefix' => substr($idempotencyKey, 0, 12),
+                        'reason' => $reason,
+                        'affected_fields' => $integrity['fields'],
+                        'expected_doc_type' => $expectedMetadata['pintu_doc_type'] ?? null,
+                        'stored_doc_type' => $normalizedProps['pintu_doc_type'] ?? null,
+                        'expected_doc_id' => $expectedMetadata['pintu_doc_id'] ?? null,
+                        'stored_doc_id' => $normalizedProps['pintu_doc_id'] ?? null,
                     ]);
 
-                    continue;
+                    return GoogleDriveLookupResult::error(
+                        reason: $reason,
+                        message: sprintf(
+                            'Google Drive identity metadata %s for idempotency key prefix %s (%s).',
+                            $reason === 'metadata_incomplete' ? 'is missing or empty' : 'does not match the expected document',
+                            substr($idempotencyKey, 0, 12),
+                            implode(', ', $integrity['fields'])
+                        ),
+                        httpStatus: null,
+                        transient: false,
+                    );
                 }
 
                 $viewUrl = method_exists($candidate, 'getWebViewLink') ? $candidate->getWebViewLink() : null;
@@ -246,7 +283,8 @@ class GoogleDriveService
      * Cari file yang sudah terunggah di Google Drive berdasarkan appProperties idempotency key.
      *
      * Mengembalikan array file saat FOUND, null saat NOT_FOUND yang terverifikasi,
-     * dan melempar GoogleDriveLookupException saat LOOKUP_ERROR (fail-closed).
+     * dan melempar GoogleDriveLookupException saat LOOKUP_ERROR (termasuk metadata_conflict
+     * dan metadata_incomplete).
      *
      * @return array{gdrive_file_id: string, gdrive_view_url: ?string}|null
      *
@@ -365,11 +403,15 @@ class GoogleDriveService
     }
 
     /**
-     * Rekonsiliasi berbatas pasca-timeout/error upload sementara dengan exponential backoff
-     * untuk mengantisipasi eventual consistency pencarian appProperties Google Drive.
+     * Rekonsiliasi berbatas pasca-timeout/error upload sementara dengan hard wall-clock deadline
+     * (berbasis monotonic clock) dan exponential backoff untuk mengantisipasi eventual consistency
+     * pencarian appProperties Google Drive.
+     *
+     * Setiap HTTP lookup yang dikirim di dalam fase rekonsiliasi dibatasi agar `timeout` dan
+     * `connect_timeout` Guzzle tidak pernah melebihi sisa waktu hingga deadline.
      *
      * Tidak pernah memicu upload ulang di dalam pemanggilan yang sama. Jika tetap tidak
-     * konklusif setelah batas percobaan atau batas waktu total tercapai, lempar exception
+     * konklusif setelah batas percobaan atau deadline wall-clock tercapai, lempar exception
      * agar Laravel Queue menjalankan retry sesuai kebijakan (backoff + maxExceptions + retryUntil).
      *
      * @param  array<string, string>  $metadata
@@ -384,24 +426,46 @@ class GoogleDriveService
         $maxAttempts = max(1, min(5, (int) config('services.google_drive.reconcile_max_attempts', 3)));
         $initialDelayMs = max(0, min(5000, (int) config('services.google_drive.reconcile_initial_delay_ms', 500)));
         $maxTotalSeconds = max(1, min(30, (int) config('services.google_drive.reconcile_max_total_seconds', 15)));
-        $deadline = microtime(true) + $maxTotalSeconds;
+        $defaultConnectTimeout = max(1, (int) config('services.google_drive.http_connect_timeout', 15));
+        $defaultHttpTimeout = max($defaultConnectTimeout, (int) config('services.google_drive.http_timeout', 120));
+
+        $deadline = $this->monotonicNowSeconds() + $maxTotalSeconds;
+        $minUsableRequestWindowSeconds = 0.05;
 
         $lastResult = null;
+        $attemptsExecuted = 0;
 
         for ($attempt = 1; $attempt <= $maxAttempts; $attempt++) {
-            $remainingMs = (int) floor(($deadline - microtime(true)) * 1000);
-            if ($attempt > 1 && $remainingMs <= 0) {
+            $remainingSeconds = $deadline - $this->monotonicNowSeconds();
+            if ($remainingSeconds < $minUsableRequestWindowSeconds) {
                 break;
             }
 
             if ($initialDelayMs > 0) {
-                $delayMs = (int) min($initialDelayMs * (2 ** ($attempt - 1)), max(0, $remainingMs));
-                if ($delayMs > 0) {
-                    $this->sleepMilliseconds($delayMs);
+                $plannedDelaySeconds = ($initialDelayMs * (2 ** ($attempt - 1))) / 1000;
+                if (($remainingSeconds - $plannedDelaySeconds) < $minUsableRequestWindowSeconds) {
+                    break;
+                }
+
+                $this->sleepMilliseconds((int) floor($plannedDelaySeconds * 1000));
+
+                $remainingSeconds = $deadline - $this->monotonicNowSeconds();
+                if ($remainingSeconds < $minUsableRequestWindowSeconds) {
+                    break;
                 }
             }
 
-            $result = $this->lookupFileByIdempotencyKey($idempotencyKey, $folderId, $metadata);
+            $effectiveTimeout = round(min((float) $defaultHttpTimeout, $remainingSeconds), 3);
+            $effectiveConnectTimeout = round(min((float) $defaultConnectTimeout, $effectiveTimeout), 3);
+
+            $attemptsExecuted++;
+            $result = $this->lookupFileByIdempotencyKey(
+                idempotencyKey: $idempotencyKey,
+                folderId: $folderId,
+                expectedMetadata: $metadata,
+                requestTimeout: $effectiveTimeout,
+                connectTimeout: $effectiveConnectTimeout,
+            );
             $lastResult = $result;
 
             if ($result->isFound()) {
@@ -419,17 +483,54 @@ class GoogleDriveService
             }
         }
 
-        if ($lastResult !== null && $lastResult->isError()) {
+        if ($lastResult !== null && $lastResult->isError() && $lastResult->errorReason !== 'timeout') {
             throw $lastResult->toException();
         }
 
         throw new GoogleDriveLookupException(
-            message: 'Google Drive post-timeout reconciliation was inconclusive after '.$maxAttempts.' lookup attempt(s); deferring to queue retry.',
+            message: sprintf(
+                'Google Drive post-timeout reconciliation was inconclusive after %d/%d lookup attempt(s) within %ds deadline; deferring to queue retry.',
+                $attemptsExecuted,
+                $maxAttempts,
+                $maxTotalSeconds
+            ),
             reason: 'reconciliation_inconclusive',
             httpStatus: null,
             transient: true,
-            previous: $uploadException,
+            previous: $lastResult?->exception ?? $uploadException,
         );
+    }
+
+    /**
+     * Eksekusi operasi Drive API dengan pembatasan timeout Guzzle per-request
+     * tanpa mengubah konfigurasi timeout permanen milik client utama.
+     *
+     * @template T
+     *
+     * @param  callable(): T  $callback
+     * @return T
+     */
+    protected function withScopedHttpTimeout(float $timeoutSeconds, float $connectTimeoutSeconds, callable $callback): mixed
+    {
+        $originalClient = $this->client->getHttpClient();
+        $baseConfig = method_exists($originalClient, 'getConfig') ? (array) $originalClient->getConfig() : [];
+
+        $scopedConfig = $baseConfig;
+        $scopedConfig['timeout'] = $timeoutSeconds;
+        $scopedConfig['connect_timeout'] = min($connectTimeoutSeconds, $timeoutSeconds);
+
+        $this->client->setHttpClient(new GuzzleClient($scopedConfig));
+
+        try {
+            return $callback();
+        } finally {
+            $this->client->setHttpClient($originalClient);
+        }
+    }
+
+    protected function monotonicNowSeconds(): float
+    {
+        return hrtime(true) / 1_000_000_000;
     }
 
     protected function sleepMilliseconds(int $milliseconds): void
@@ -440,24 +541,72 @@ class GoogleDriveService
     }
 
     /**
-     * Pastikan metadata identitas dokumen pada appProperties tidak bertentangan dengan dokumen target.
+     * Klasifikasikan integritas metadata identitas dokumen pada appProperties.
+     *
+     * Ketersediaan kedua field identitas selalu diwajibkan. Metadata yang hilang atau
+     * kosong diklasifikasikan sebagai `incomplete` dan tidak pernah dianggap sebagai
+     * kecocokan implisit. Field yang tersedia namun berbeda dari nilai yang diharapkan
+     * diklasifikasikan sebagai `conflict`.
+     *
+     * @param  array<string, string>  $storedProps
+     * @param  array<string, string>  $expectedMetadata
+     * @return array{status: 'ok'|'incomplete'|'conflict', fields: array<int, string>}
+     */
+    protected function classifyMetadataIntegrity(array $storedProps, array $expectedMetadata): array
+    {
+        $incompleteFields = [];
+        $conflictFields = [];
+
+        foreach (self::IDENTITY_METADATA_FIELDS as $key) {
+            $storedValue = $storedProps[$key] ?? null;
+            $storedIsPresent = is_scalar($storedValue) && trim((string) $storedValue) !== '';
+
+            if (! $storedIsPresent) {
+                $incompleteFields[] = $key;
+
+                continue;
+            }
+
+            $expectedValue = $expectedMetadata[$key] ?? null;
+            $expectedIsPresent = is_scalar($expectedValue) && trim((string) $expectedValue) !== '';
+
+            if ($expectedIsPresent && ! hash_equals((string) $expectedValue, (string) $storedValue)) {
+                $conflictFields[] = $key;
+            }
+        }
+
+        if ($incompleteFields !== []) {
+            return ['status' => 'incomplete', 'fields' => $incompleteFields];
+        }
+
+        if ($conflictFields !== []) {
+            return ['status' => 'conflict', 'fields' => $conflictFields];
+        }
+
+        return ['status' => 'ok', 'fields' => []];
+    }
+
+    /**
+     * Kembalikan daftar field metadata identitas dokumen yang hilang, kosong, atau bertentangan.
+     *
+     * @param  array<string, string>  $storedProps
+     * @param  array<string, string>  $expectedMetadata
+     * @return array<int, string>
+     */
+    protected function detectMetadataConflicts(array $storedProps, array $expectedMetadata): array
+    {
+        return $this->classifyMetadataIntegrity($storedProps, $expectedMetadata)['fields'];
+    }
+
+    /**
+     * Pastikan metadata identitas dokumen lengkap dan (bila diharapkan) cocok.
      *
      * @param  array<string, string>  $storedProps
      * @param  array<string, string>  $expectedMetadata
      */
     protected function matchesExpectedMetadata(array $storedProps, array $expectedMetadata): bool
     {
-        foreach (['pintu_doc_type', 'pintu_doc_id'] as $key) {
-            if (! isset($expectedMetadata[$key]) || $expectedMetadata[$key] === '') {
-                continue;
-            }
-
-            if (isset($storedProps[$key]) && ! hash_equals((string) $expectedMetadata[$key], (string) $storedProps[$key])) {
-                return false;
-            }
-        }
-
-        return true;
+        return $this->classifyMetadataIntegrity($storedProps, $expectedMetadata)['status'] === 'ok';
     }
 
     /**
