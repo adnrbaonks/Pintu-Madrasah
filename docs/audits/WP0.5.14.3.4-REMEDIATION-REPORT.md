@@ -2,7 +2,7 @@
 
 **Repository:** `adnrbaonks/Pintu-Madrasah`
 **Tanggal:** 3 Desember 2026
-**Branch:** `fix/wp0-5-14-3-4-remediation` (stacked di atas head PR #14)
+**Branch:** `fix/wp0-5-14-3-4-remediation` (rebase langsung di atas `main` setelah PR #13 & PR #14 di-merge)
 **Acuan audit:** `docs/audits/WP0.5.14.3-FINAL-REVIEW.md`
 
 ---
@@ -31,13 +31,13 @@ Tidak ada data lama yang dihapus. Tidak ada perubahan signature publik yang brea
 
 | Item | Nilai |
 |---|---|
-| `origin/main` | `a4bc764488abfea2a9a491443b66569dbebcf876` |
-| PR #13 | **OPEN**, head `62e48d367d84d404cad1add6dfd4fdaef9e2516e` |
-| PR #14 | OPEN, head `b7f5d8fee7bb7bde13db4585343c3d0614f927a6` |
-| Branch remediasi | `fix/wp0-5-14-3-4-remediation` (dari `b7f5d8f`) |
-| PR #13 merged? | **Belum** |
+| `origin/main` (final) | `da310109e5989a652d8365e670e67d1ea399a9ae` |
+| PR #13 | **MERGED** — squash commit `f834eb99b327c5e74fee1493205196bd39a5118e` (2026-12-03T04:57:49Z) |
+| PR #14 | **MERGED** — squash commit `da310109e5989a652d8365e670e67d1ea399a9ae` (2026-12-03T05:03:36Z) |
+| PR #15 | OPEN (DRAFT), base `main`, head hasil rebase `6020c8bfad3ab08870a33f544cae568d0898fd5e` |
+| Branch remediasi | `fix/wp0-5-14-3-4-remediation`, 3 commit di atas `main` |
 
-Karena PR #13 belum merged, branch remediasi dibuat **stacked di atas PR #14** tanpa rebase, sesuai instruksi §2 dan keputusan maintainer. PR #13 tetap menjadi prasyarat merge; setelah #13 merged, branch ini harus di-rebase ke `main` agar commit #13 hilang dari diff.
+Integrasi dilakukan berurutan: PR #13 di-squash ke `main`, PR #14 di-rebase ke `main` baru (hanya 2 commit PR #14 yang diputar ulang, 3 commit PR #13 tidak terduplikasi) lalu di-squash, dan PR #15 di-rebase dengan `rebase --onto origin/main b7f5d8f` sehingga hanya 3 commit remediation yang tersisa. Diff PR #15 terhadap `main` kini berisi 16 file (+2038/−74) tanpa duplikasi perubahan PR #13/#14.
 
 ---
 
@@ -190,7 +190,29 @@ Skip pada full suite adalah `EmisReconciliationBenchmarkTest` yang opt-in via `E
 | `47034985477` | Tests (SQLite) | **PASS** — 339 passed, 7 skipped, 3.021 assertions (110 s) |
 | `47034985477` | Tests (MySQL 8 + Redis) | **PASS** — 345 passed, 1 skipped, 3.125 assertions (152 s) |
 
-Run `47034985477` adalah run pertama setelah perbaikan konfigurasi lock store. Seluruh empat job PASS. Skip pada job SQLite adalah test yang memang membutuhkan Redis dan self-skip bila layanan tidak tersedia; test yang sama dijalankan pada job MySQL 8 + Redis (hanya benchmark opt-in yang tetap skip).
+| `47040025584` (head `6020c8b`, base `main`) | Validate & format | **PASS** |
+| `47040025584` | Build frontend assets | **PASS** |
+| `47040025584` | Tests (SQLite) | **PASS** |
+| `47040025584` | Tests (MySQL 8 + Redis) | **PASS** |
+
+Run `47034985477` adalah run pertama setelah perbaikan konfigurasi lock store. Run `47040025584` adalah run pada head hasil rebase di atas `main` — seluruh empat job PASS, `mergeStateStatus: CLEAN`. Skip pada job SQLite adalah test yang memang membutuhkan Redis dan self-skip bila layanan tidak tersedia; test yang sama dijalankan pada job MySQL 8 + Redis (hanya benchmark opt-in yang tetap skip).
+
+### F.5 Integrasi Berurutan & Rebase (3 Desember 2026)
+
+| Langkah | Hasil |
+|---|---|
+| Merge PR #13 ke `main` | Squash `f834eb9`; CI 4/4 PASS sebelum merge |
+| Rebase PR #14 ke `main` baru | `git rebase --onto origin/main 62e48d3` — hanya 2 commit PR #14; tanpa konflik |
+| Verifikasi diff PR #14 | 11 file, +1488/−104 — identik dengan diff asli PR #14 vs PR #13 (tidak ada duplikasi PR #13) |
+| Test lokal PR #14 pasca-rebase | 7 suite Google Drive: 87/87 PASS, 633 assertions; Pint PASS |
+| CI PR #14 (run `47039186912`) | 4/4 PASS |
+| Merge PR #14 ke `main` | Squash `da31010` |
+| Rebase PR #15 ke `main` | `git rebase --onto origin/main b7f5d8f` — 3 commit remediation; tanpa konflik |
+| Verifikasi diff PR #15 | 16 file, +2038/−74; hanya perubahan remediation + dokumen audit + konfigurasi CI |
+| Test lokal PR #15 pasca-rebase | 8 suite Google Drive 118/118 PASS; SQLite 346/339 pass/7 skip; MySQL+Redis 346/345 pass/1 skip; outbox 5/5; Pint PASS; `schedule:list` PASS; `migrate:fresh --seed` PASS; `npm run build` PASS |
+| CI PR #15 (run `47040025584`) | 4/4 PASS, `mergeStateStatus: CLEAN` |
+
+Tidak ada force push ke `main`. Rebase hanya dilakukan pada branch PR (#14 dan #15) dengan `--force-with-lease`.
 
 ### F.4 CI Configuration Remediation (WP0.5.14.3.4.1)
 
@@ -269,7 +291,7 @@ Assertion perilaku lama (fairness batch, cooldown, `busy`, `missing_archive`, `n
 
 ## G. Remaining Risks
 
-1. **Ketergantungan stack.** PR ini stacked di atas PR #14/#13. Wajib rebase setelah #13 merged; jangan merge sebelum #13.
+1. ~~Ketergantungan stack.~~ **SELESAI** — PR #13 (`f834eb9`) dan PR #14 (`da31010`) sudah merged; PR #15 sudah rebase langsung di atas `main`, sehingga tidak ada lagi commit PR #13/#14 di diff-nya.
 2. **Foto siswa memiliki pola yang sama.** `photo` memakai ID baris Student sebagai idempotency key; re-upload foto dapat menunjuk file lama. Di luar scope WP ini; perlu follow-up.
 3. **Tidak ada unique constraint `(student_id, document_type)`.** Dua request upload pertama yang benar-benar bersamaan dapat membuat dua baris. Belum diperbaiki karena memerlukan deduplikasi data lama.
 4. **Dispatch gagal pada re-upload.** Versi sudah naik dan `gdrive_file_id` sudah dikosongkan; `previous_gdrive_file_id` menyimpan versi lama dan status menjadi `failed/dispatch`. Operator harus mengunggah ulang. Tidak ada kehilangan file, tetapi tautan aktif sementara kosong.
@@ -285,12 +307,13 @@ Assertion perilaku lama (fairness batch, cooldown, `busy`, `missing_archive`, `n
 
 ## H. Final Recommendation
 
-**READY FOR FINAL REVIEW.** Seluruh empat job CI pada run `47034985477` PASS: Validate & format, Build frontend assets, Tests (SQLite), dan Tests (MySQL 8 + Redis).
+**SIAP UNTUK FINAL APPROVAL (belum di-merge).** PR #13 dan PR #14 sudah masuk `main` (`f834eb9`, `da31010`); PR #15 sudah di-rebase ke `main` dan head `6020c8b` lolos seluruh empat job CI pada run `47040025584` dengan `mergeStateStatus: CLEAN`.
 
-Prasyarat merge tetap:
+Status:
 
-1. PR #13 harus ditinjau dan di-merge terlebih dahulu.
-2. Setelah #13 merged, branch ini di-rebase ke `main`, lalu CI dijalankan ulang dan hasilnya dilampirkan.
-3. PR #15 tetap DRAFT sampai final review selesai.
+1. ✅ PR #13 merged (squash `f834eb9`), CI 4/4 PASS.
+2. ✅ PR #14 rebase ke `main` lalu merged (squash `da31010`), CI 4/4 PASS.
+3. ✅ PR #15 rebase ke `main` (head `6020c8b`), CI 4/4 PASS.
+4. ⏸️ PR #15 **tidak di-merge** dan tidak diaktifkan auto-merge; menunggu persetujuan eksplisit pemilik repository.
 
-Tidak ada temuan HIGH/MEDIUM dari audit yang tersisa tanpa perbaikan atau dokumentasi. C.1–C.8 berstatus FIXED dengan regression test; C.9–C.10 REVIEWED/FIXED. PR ini **belum** dinyatakan siap merge selama PR #13 masih terbuka.
+Tidak ada temuan HIGH/MEDIUM dari audit yang tersisa tanpa perbaikan atau dokumentasi. C.1–C.8 berstatus FIXED dengan regression test; C.9–C.10 REVIEWED/FIXED.
