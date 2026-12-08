@@ -6,6 +6,7 @@ use App\Exceptions\GoogleDriveLookupException;
 use App\Models\AcademicYear;
 use App\Models\Student;
 use App\Support\GoogleDriveLookupResult;
+use App\Support\SensitiveDataRedactor;
 use Google\Service\Drive\FileList as GoogleDriveFileList;
 use Google\Service\Exception as GoogleServiceException;
 use Google_Client;
@@ -343,7 +344,7 @@ class GoogleDriveService
                 $pageToken = $nextPageToken;
             }
         } catch (Throwable $e) {
-            $classified = $this->classifyDriveException($e);
+            $classified = self::classifyDriveException($e);
 
             Log::warning('[GDRIVE] Gagal memeriksa file eksisting berdasarkan idempotency key (fail-closed)', [
                 'idempotency_key_prefix' => substr($idempotencyKey, 0, 12),
@@ -468,7 +469,7 @@ class GoogleDriveService
                 'gdrive_view_url' => $result->getWebViewLink(),
             ];
         } catch (Throwable $e) {
-            $uploadError = $this->classifyDriveException($e);
+            $uploadError = self::classifyDriveException($e);
 
             Log::warning('[GDRIVE] Upload gagal atau timeout; mengevaluasi rekonsiliasi via idempotency key.', [
                 'idempotency_key_prefix' => substr($idempotencyKey, 0, 12),
@@ -714,25 +715,21 @@ class GoogleDriveService
      */
     protected function redactSensitive(?string $message): string
     {
-        $message = trim((string) $message);
-
-        $patterns = [
-            '/([?&](?:key|api_key|access_token|refresh_token|id_token|client_secret|code)=)[^&\s]+/i',
-            '/("(?:access_token|refresh_token|id_token|client_secret|api_key)"\s*:\s*")[^"]+/i',
-            '/(Bearer\s+)[A-Za-z0-9\-._~+\/]+=*/i',
-        ];
-
-        $message = preg_replace($patterns, '$1[REDACTED]', $message) ?? $message;
-
-        return mb_substr($message, 0, 300);
+        return SensitiveDataRedactor::redact($message);
     }
 
     /**
      * Klasifikasikan exception Google Drive / Guzzle menjadi reason, HTTP status, dan sifat transient.
      *
+     * Klasifikasi memakai status HTTP + reason terstruktur dari Google
+     * (`error.errors[].reason`), bukan substring mentah. 403 dengan reason
+     * rate limit tetap transien; 403 permission/config permanen; reason 403
+     * yang tidak dikenal diperlakukan konservatif sebagai permanen agar tidak
+     * berputar tanpa batas, sementara rekonsiliasi tetap aman.
+     *
      * @return array{reason: string, http_status: ?int, transient: bool}
      */
-    protected function classifyDriveException(Throwable $e): array
+    public static function classifyDriveException(Throwable $e): array
     {
         if ($e instanceof GoogleDriveLookupException) {
             return [
@@ -755,11 +752,57 @@ class GoogleDriveService
             $httpStatus = (int) $e->getCode();
         }
 
+        $providerReason = self::extractProviderReason($e);
+        $normalizedReason = $providerReason !== null ? strtolower($providerReason) : null;
+
         if ($httpStatus === 401) {
             return ['reason' => 'http_401', 'http_status' => 401, 'transient' => false];
         }
 
         if ($httpStatus === 403) {
+            $transientReasons = [
+                'ratelimitexceeded',
+                'userratelimitexceeded',
+                'quotaexceeded',
+                'rate_limit_exceeded',
+                'rate limit exceeded',
+            ];
+            $permanentReasons = [
+                'permissiondenied',
+                'permission_denied',
+                'insufficientfilepermissions',
+                'insufficient permissions',
+                'forbidden',
+                'accessnotconfigured',
+                'invalidcredentials',
+                'invalid_credentials',
+                'unauthorized',
+                'autherror',
+                'domainpolicy',
+            ];
+
+            if ($normalizedReason !== null && in_array($normalizedReason, $transientReasons, true)) {
+                return [
+                    'reason' => 'http_403_rate_limit',
+                    'http_status' => 403,
+                    'transient' => true,
+                ];
+            }
+
+            if ($normalizedReason !== null && in_array($normalizedReason, $permanentReasons, true)) {
+                return ['reason' => 'http_403', 'http_status' => 403, 'transient' => false];
+            }
+
+            // Reason tidak dikenal: hanya pesan rate-limit eksplisit yang boleh
+            // dianggap transien; selain itu konservatif permanen.
+            if (preg_match('/\brate\s*limit\b|\bquota\s+exceeded\b/i', $e->getMessage()) === 1) {
+                return [
+                    'reason' => 'http_403_rate_limit',
+                    'http_status' => 403,
+                    'transient' => true,
+                ];
+            }
+
             return ['reason' => 'http_403', 'http_status' => 403, 'transient' => false];
         }
 
@@ -793,6 +836,41 @@ class GoogleDriveService
         }
 
         return ['reason' => 'lookup_error', 'http_status' => $httpStatus, 'transient' => true];
+    }
+
+    /**
+     * Ambil reason terstruktur dari Google Service Exception atau body Guzzle.
+     */
+    private static function extractProviderReason(Throwable $e): ?string
+    {
+        if ($e instanceof GoogleServiceException) {
+            $errors = $e->getErrors();
+            if (is_array($errors)) {
+                foreach ($errors as $error) {
+                    if (is_array($error) && isset($error['reason']) && is_string($error['reason'])) {
+                        return $error['reason'];
+                    }
+                }
+            }
+        }
+
+        if ($e instanceof RequestException && $e->hasResponse()) {
+            $body = (string) $e->getResponse()->getBody();
+            $decoded = json_decode($body, true);
+
+            if (is_array($decoded)) {
+                $reason = $decoded['error']['errors'][0]['reason']
+                    ?? $decoded['error']['details'][0]['reason']
+                    ?? $decoded['error']['status']
+                    ?? null;
+
+                if (is_string($reason) && $reason !== '') {
+                    return $reason;
+                }
+            }
+        }
+
+        return null;
     }
 
     /**

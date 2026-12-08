@@ -197,7 +197,7 @@ Skip pada full suite adalah `EmisReconciliationBenchmarkTest` yang opt-in via `E
 
 Run `47034985477` adalah run pertama setelah perbaikan konfigurasi lock store. Run `47040025584` adalah run pada head hasil rebase di atas `main` — seluruh empat job PASS, `mergeStateStatus: CLEAN`. Skip pada job SQLite adalah test yang memang membutuhkan Redis dan self-skip bila layanan tidak tersedia; test yang sama dijalankan pada job MySQL 8 + Redis (hanya benchmark opt-in yang tetap skip).
 
-### F.5 Integrasi Berurutan & Rebase (3 Desember 2026)
+### F.6 Integrasi Berurutan & Rebase (3 Desember 2026)
 
 | Langkah | Hasil |
 |---|---|
@@ -289,17 +289,123 @@ Assertion perilaku lama (fairness batch, cooldown, `busy`, `missing_archive`, `n
 
 ---
 
+## F.5 — Final Correctness & Recovery Remediation (WP0.5.14.3.4.2)
+
+### Baseline dan final HEAD
+
+| Item | Nilai |
+|---|---|
+| Branch | `fix/wp0-5-14-3-4-remediation` |
+| Baseline HEAD | `7b791ea79ace6cd95658b160642d41215fab4d90` |
+| Base PR | `main` (`da310109e5989a652d8365e670e67d1ea399a9ae`) |
+| PR | #15, OPEN, non-draft, belum di-merge |
+| Review threads awal | 14 unresolved (qodo-code-review), 0 outdated |
+| CI baseline | run `47041363985`, 4/4 SUCCESS |
+| Final code HEAD | commit yang memuat perubahan §F.5 ini (lihat riwayat PR #15) |
+
+### Temuan dan root cause yang diperbaiki
+
+| ID | Temuan | Root cause | Status |
+|---|---|---|---|
+| C.1 | Job AI lama dapat memproses submission baru | Job tidak membawa snapshot `upload_version`; pengecekan hanya status di awal | FIXED |
+| C.2 | Upload/recovery dapat memilih arsip versi lama | Arsip disimpan `{id}.{ext}`; pencarian memakai prefix id | FIXED |
+| C.3 | Job Drive lama dapat menimpa hasil versi baru | Commit hanya memeriksa lease, bukan versi/token/status | FIXED |
+| C.4 | Retry manual tidak mengikuti tahap kegagalan | Semua tipe langsung dispatch upload Drive | FIXED |
+| C.5 | Counter tidak direset atomik | Reset dilakukan tanpa klaim state/versi | FIXED |
+| C.6 | Outage dispatch queue tidak pernah exhausted | Catch dispatch hanya revert klaim, tanpa mencatat percobaan | FIXED |
+| C.7 | Reaper menganggap semua `pending` abandoned | Tidak ada bukti dispatch/usia receipt | FIXED |
+| C.8 | Metrik exhausted menghitung dokumen aktif | Query hanya melihat counter tanpa scope status | FIXED |
+| C.9 | 403 rate limit diklasifikasi permanen | Klasifikasi substring, digit tanpa batas kata | FIXED |
+| C.10 | Kegagalan nyata ditimpa `dispatch/queue_unavailable` | Catch controller menulis tanpa syarat | FIXED |
+| C.11 | Helper model tanpa type hint | Parameter `$model` untyped | FIXED |
+| C.12 | Redaksi kredensial terduplikasi | Dua implementasi regex terpisah | FIXED |
+| C.13 | Komentar inline seharusnya PHPDoc | Dokumentasi claim/revert inline | FIXED |
+
+### Perubahan kode utama
+
+1. **Version snapshot dan guard job AI** — `ProcessStudentDocumentJob` menerima `?int $uploadVersion`; job legacy tanpa snapshot hanya boleh menyentuh versi 1. Setiap penulisan status/kegagalan memakai transaksi + `lockForUpdate()` dan membandingkan versi. Job usang menghapus hanya file sementara miliknya dan tidak memanggil AI, tidak mengubah data siswa, tidak mengubah status, dan tidak mendispatch Drive.
+2. **Arsip version-scoped** — `StudentDocument::archivePathForVersion()` dan `findArchivePath()` memakai `archives/student_document/{id}/v{n}.{ext}`. Versi > 1 tidak pernah fallback ke file versi lain; versi 1 boleh memakai path legacy hanya bila tepat satu kandidat. `ArchiveController::show()` meresolusi arsip siswa melalui helper yang sama.
+3. **Guard versi + token pada job Drive** — `UploadToGoogleDriveJob` menerima snapshot versi dan token dispatch. Claim mencatat `claimedVersion`/`claimedDispatchToken`; commit sukses, penandaan gagal, `failed()`, dan pencarian arsip memverifikasi versi, token, dan status `uploading`. Job usang tidak menulis status, file Drive, metadata, atau field kegagalan.
+4. **Receipt dispatch** — migrasi aditif baru `2026_12_08_000001_add_dispatch_receipt_to_student_documents_table.php` menambahkan `gdrive_dispatch_token` dan `gdrive_dispatched_at`. Process job dan recovery merotasi token secara atomik sebelum dispatch; kegagalan dispatch me-revert klaim dan mengosongkan receipt.
+5. **Recovery berbasis bukti** — `pending` hanya di-reap bila receipt tidak ada/lebih tua dari `recovery_pending_reap_minutes` (default 60). `uploading` hanya dianggap stale setelah `recovery_uploading_stale_minutes` (default 15) dan lock upload bebas. Dispatch gagal setelah klaim menaikkan `recovery_attempts` (C.6).
+6. **Metrik exhausted akurat** — hanya status yang benar-benar dapat dipulihkan (`ai_completed`, `failed/drive/transient`, `pending` dengan receipt stale) yang dihitung exhausted. Dokumen `processing`/`uploading` aktif, `uploaded`, dan kegagalan permanen dipisahkan sebagai kebutuhan operator.
+7. **Retry manual per tahap** — `ArchiveController::retryStudentDocument()` merutekan kegagalan AI/dispatch tanpa hasil AI ke job AI (menyalin arsip versi aktif ke temp), kegagalan Drive/reconciliation ke job upload versi yang sama, dan menolak retry Drive-only bila arsip aktif hilang/validasi gagal. Reset counter hanya terjadi di klaim atomik yang menyertakan versi + state.
+8. **Klasifikasi Google struktural** — `GoogleDriveService::classifyDriveException()` menjadi `public static`, membaca `getCode()` + `getErrors()[].reason`/body Guzzle. 403 `rateLimitExceeded`/`userRateLimitExceeded`/`quotaExceeded` transien; permission/invalid credentials/config permanen; reason tak dikenal konservatif permanen. Job Drive mendelegasikan klasifikasi untuk exception Google/Guzzle.
+9. **Redaksi terpusat** — `App\Support\SensitiveDataRedactor` menangani query key/token, JSON secret, header Authorization, Bearer, dan rantai previous exception. Dipakai oleh service Drive, kedua job, controller upload/retry, dan log recovery.
+10. **Type & PHPDoc** — helper model memakai `Illuminate\Database\Eloquent\Model`; komentar klaim/revert dipindah ke PHPDoc.
+
+### Regression test baru
+
+Ditambahkan ke `tests/Feature/Wp051434GdriveRemediationTest.php`:
+
+| Test | Skenario |
+|---|---|
+| `test_c1_11_stale_ai_job_cannot_modify_newer_version` | Job AI v1 setelah re-upload v2 tidak memanggil AI/mengubah state |
+| `test_c1_12_stale_drive_job_cannot_commit_success_over_newer_version` | Upload lama selesai di Drive tetapi commit ditolak |
+| `test_c1_13_stale_drive_failed_callback_cannot_mark_newer_version_failed` | `failed()` lama tidak menandai versi baru gagal |
+| `test_c2_10_pdf_to_jpg_switch_uses_active_version_archive` | PDF v1 → JPG v2 memakai arsip v2 |
+| `test_c2_11_missing_active_version_archive_never_falls_back_to_old_version` | Arsip v2 hilang = gagal eksplisit, tanpa fallback |
+| `test_c7_04_pending_with_valid_receipt_is_not_reaped_but_stale_receipt_is` | Queue lambat tidak diduplikasi; receipt stale di-reap |
+| `test_c8_01_exhausted_metric_excludes_active_and_non_recoverable_documents` | Metrik exhausted hanya untuk dokumen eligible |
+| `test_c9_01_403_rate_limit_is_transient_and_permission_denied_is_permanent` | Klasifikasi 403/401/429 struktural |
+| `test_c10_01_sync_ai_failure_is_preserved_by_dispatch_catch` | Kegagalan AI sync tidak ditimpa dispatch/queue_unavailable |
+| `test_c4_01_manual_retry_routes_ai_failure_to_ai_job_and_resets_counters` | Retry AI + reset atomik |
+| `test_c4_02_manual_retry_routes_drive_failure_to_upload_job_same_version` | Retry Drive versi sama + token baru |
+| `test_c4_03_manual_retry_without_active_archive_blocks_drive_only_dispatch` | Tanpa arsip aktif tidak ada Drive-only job |
+
+Ekspektasi lama yang berubah (bukan dilonggarkan): `c3_03` kini mengharapkan `recovery_attempts = 1` sesuai C.6; assertion arsip hasil Process job memakai path version-scoped.
+
+### Hasil pengujian
+
+| Gate | Hasil |
+|---|---|
+| SQLite tanpa Redis (`GOOGLE_DRIVE_LOCK_STORE=array`) | **359 tests, 358 passed, 1 skipped, 3.191 assertions** |
+| MySQL 8 + Redis (`GOOGLE_DRIVE_LOCK_STORE=redis`) | **359 tests, 358 passed, 1 skipped, 3.191 assertions** |
+| Suite Google Drive + regression baru | PASS |
+| Konkurensi lintas-proses nyata (MySQL 8 + Redis) | **PASS** — dua proses `artisan documents:recover-stuck-gdrive` paralel menghasilkan tepat 1 job; `tests/Concurrency/redis_recovery_concurrency.php` |
+| `vendor/bin/pint --test app config database routes tests bootstrap/app.php` | **PASS** |
+| `php artisan schedule:list` | PASS — 4 jadwal, termasuk `documents:recover-stuck-gdrive` tiap 5 menit |
+| `npm run build` | PASS |
+| CI 4/4 | Diisi setelah push (run URL ditambahkan pada commit dokumentasi berikutnya) |
+
+Skip pada SQLite adalah test yang memang self-skip karena Redis tidak tersedia dan satu benchmark opt-in; pada MySQL + Redis seluruh test Redis berjalan.
+
+### Lock Safety Assessment
+
+- Distributed lock tetap `redis` pada MySQL job; tidak ada downgrade ke `array` untuk test distributed.
+- `array` hanya dipakai pada suite SQLite single-process.
+- Job Drive memverifikasi lease + fence + versi + token + status sebelum setiap commit; lease saja tidak cukup.
+- Recovery memakai lock dispatch non-blocking + CAS state/`updated_at` + rotasi receipt; dua scheduler paralel terbukti hanya menghasilkan satu dispatch.
+
+### Status review thread
+
+14 thread qodo-code-review awal; seluruh area sudah ditangani di kode dan regression test. Balasan teknis + referensi test/commit akan dipasang setelah CI run final; thread hanya di-resolve bila bukti CI/test tersedia.
+
+### Residual risk
+
+1. **Unique constraint `(student_id, document_type)` belum ditambahkan.** Dua upload pertama yang benar-benar bersamaan masih dapat membuat dua baris. Diperlukan audit duplikat/soft-delete dan migrasi backfill terpisah.
+2. **Idempotency foto siswa** memakai ID Student; risiko file lama pada re-upload foto masih ada dan berada di luar scope ini.
+3. **Riwayat versi DB satu level.** Hanya pointer versi sebelumnya; audit multi-level memerlukan tabel riwayat terpisah.
+4. **Presisi `updated_at` MySQL** dapat mempersempit CAS pada detik yang sama; lock dispatch + receipt tetap menjadi pengaman utama.
+5. **Perubahan skema aditif** (`gdrive_dispatch_token`, `gdrive_dispatched_at`) harus dijalankan melalui migrasi normal; belum menyentuh produksi.
+
+### Keputusan akhir §F.5
+
+**READY FOR FINAL APPROVAL** — seluruh temuan C.1–C.13 FIXED dengan regression test, SQLite dan MySQL+Redis PASS, konkurensi lintas-proses PASS, Pint/schedule/build PASS. PR #15 tetap OPEN dan belum di-merge; merge memerlukan persetujuan eksplisit pemilik repository.
+
+---
+
 ## G. Remaining Risks
 
 1. ~~Ketergantungan stack.~~ **SELESAI** — PR #13 (`f834eb9`) dan PR #14 (`da31010`) sudah merged; PR #15 sudah rebase langsung di atas `main`, sehingga tidak ada lagi commit PR #13/#14 di diff-nya.
 2. **Foto siswa memiliki pola yang sama.** `photo` memakai ID baris Student sebagai idempotency key; re-upload foto dapat menunjuk file lama. Di luar scope WP ini; perlu follow-up.
 3. **Tidak ada unique constraint `(student_id, document_type)`.** Dua request upload pertama yang benar-benar bersamaan dapat membuat dua baris. Belum diperbaiki karena memerlukan deduplikasi data lama.
 4. **Dispatch gagal pada re-upload.** Versi sudah naik dan `gdrive_file_id` sudah dikosongkan; `previous_gdrive_file_id` menyimpan versi lama dan status menjadi `failed/dispatch`. Operator harus mengunggah ulang. Tidak ada kehilangan file, tetapi tautan aktif sementara kosong.
-5. **Duplicate queue saat worker mati.** Reaper `pending` dapat mengirim job ulang setiap 5 menit selama worker tidak berjalan. Job idempoten (lock + `isAlreadyUploaded`), tetapi antrean dapat menumpuk.
+5. ~~Duplicate queue saat worker mati.~~ **SELESAI (C.7)** — `pending` dengan receipt valid tidak di-reap; hanya receipt yang lebih tua dari `recovery_pending_reap_minutes` atau hilang yang dianggap abandoned. `uploading` aktif juga tidak di-clone.
 6. **CAS presisi detik.** Pada MySQL `updated_at` presisi 1 detik; dua klaim pada detik yang sama dapat lolos CAS. Lock dispatch non-blocking adalah pengaman utama.
 7. **Klaim `pending` tanpa `ai_verification_result`.** Dokumen pending yang tidak memiliki array hasil AI akan dilewati recovery (tidak dihitung operator). Tidak terjadi pada alur normal karena pending selalu berasal dari `ai_completed`.
 8. **Riwayat DB satu level.** DB hanya menyimpan pointer versi sebelumnya; versi lebih lama ada di Drive dan dapat diaudit melalui metadata. Jika audit DB multi-level diperlukan, tabel riwayat terpisah harus ditambahkan.
-9. **Uji konkurensi bukan proses paralel nyata.** CAS dan lock diuji pada level database/unit; tidak ada dua proses PHP terpisah. Dijelaskan agar tidak menyesatkan.
+9. ~~Uji konkurensi bukan proses paralel nyata.~~ **SELESAI** — `tests/Concurrency/redis_recovery_concurrency.php` menjalankan dua proses `artisan documents:recover-stuck-gdrive` paralel pada MySQL 8 + Redis; hasil: tepat satu job, status `pending`, receipt terisi.
 10. **Lock `array` tidak setara Redis.** Pada job SQLite, lock hanya berlaku dalam satu proses. Ini memadai untuk test logika, tetapi bukan bukti distributed locking; bukti tersebut hanya ada pada job MySQL 8 + Redis.
 11. **Dokumentasi `.env.example`.** Developer yang menjalankan lebih dari satu worker lokal harus mengganti `GOOGLE_DRIVE_LOCK_STORE` ke `redis`/`database`; nilai default pada contoh tetap `redis` agar deployment tidak salah.
 
@@ -307,13 +413,13 @@ Assertion perilaku lama (fairness batch, cooldown, `busy`, `missing_archive`, `n
 
 ## H. Final Recommendation
 
-**SIAP UNTUK FINAL APPROVAL (belum di-merge).** PR #13 dan PR #14 sudah masuk `main` (`f834eb9`, `da31010`); PR #15 sudah di-rebase ke `main` dan head `6020c8b` lolos seluruh empat job CI pada run `47040025584` dengan `mergeStateStatus: CLEAN`.
+**READY FOR FINAL APPROVAL (belum di-merge).** PR #13 dan PR #14 sudah masuk `main` (`f834eb9`, `da31010`). PR #15 memuat remediasi final WP0.5.14.3.4.2 pada branch `fix/wp0-5-14-3-4-remediation` dengan baseline `7b791ea`; hasil gate lokal: SQLite 358/359 pass (1 opt-in skip), MySQL 8 + Redis 358/359 pass (1 opt-in skip), konkurensi lintas-proses PASS, Pint PASS, schedule PASS, build PASS.
 
 Status:
 
 1. ✅ PR #13 merged (squash `f834eb9`), CI 4/4 PASS.
 2. ✅ PR #14 rebase ke `main` lalu merged (squash `da31010`), CI 4/4 PASS.
-3. ✅ PR #15 rebase ke `main` (head `6020c8b`), CI 4/4 PASS.
+3. ✅ PR #15 memuat remediasi final C.1–C.13; CI final dicatat pada PR setelah push.
 4. ⏸️ PR #15 **tidak di-merge** dan tidak diaktifkan auto-merge; menunggu persetujuan eksplisit pemilik repository.
 
-Tidak ada temuan HIGH/MEDIUM dari audit yang tersisa tanpa perbaikan atau dokumentasi. C.1–C.8 berstatus FIXED dengan regression test; C.9–C.10 REVIEWED/FIXED.
+Tidak ada temuan HIGH/MEDIUM dari audit yang tersisa tanpa perbaikan atau dokumentasi. C.1–C.13 berstatus FIXED dengan regression test; risiko residual didokumentasikan pada §F.5 dan §G.

@@ -3,6 +3,7 @@
 namespace App\Models;
 
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 
 class StudentDocument extends Model
@@ -64,6 +65,8 @@ class StudentDocument extends Model
         'superseded_at',
         'failure_stage',
         'failure_reason',
+        'gdrive_dispatch_token',
+        'gdrive_dispatched_at',
     ];
 
     protected function casts(): array
@@ -77,6 +80,7 @@ class StudentDocument extends Model
             'upload_version' => 'integer',
             'recovery_attempts' => 'integer',
             'superseded_at' => 'datetime',
+            'gdrive_dispatched_at' => 'datetime',
         ];
     }
 
@@ -87,6 +91,52 @@ class StudentDocument extends Model
     public function currentUploadVersion(): int
     {
         return max(1, (int) ($this->upload_version ?? 1));
+    }
+
+    /**
+     * Path arsip lokal yang terikat pada versi submission.
+     *
+     * Format baru selalu version-scoped: archives/student_document/{id}/v{n}.{ext}.
+     */
+    public static function archivePathForVersion(string $documentId, int $version, string $extension): string
+    {
+        $extension = strtolower(ltrim($extension, '.'));
+
+        return "archives/student_document/{$documentId}/v{$version}.{$extension}";
+    }
+
+    /**
+     * Resolusi arsip lokal untuk versi tertentu (default versi aktif).
+     *
+     * Versi > 1 hanya boleh memakai arsip version-scoped; tidak pernah fallback
+     * ke file versi lain. Versi 1 memakai arsip scoped bila ada, lalu fallback
+     * ke path legacy `{id}.{ext}` selama tepat satu kandidat ditemukan. Jika
+     * kandidat ambigu, hasilnya null sehingga pemanggil wajib gagal eksplisit
+     * (tidak menebak file mana yang benar).
+     */
+    public function findArchivePath(?int $version = null): ?string
+    {
+        $version ??= $this->currentUploadVersion();
+        $directory = "archives/student_document/{$this->id}";
+        $pattern = '/^v'.preg_quote((string) $version, '/').'\.[a-z0-9]+$/i';
+
+        $scoped = collect(Storage::disk('local')->files($directory))
+            ->filter(fn (string $path): bool => preg_match($pattern, basename($path)) === 1)
+            ->values();
+
+        if ($scoped->count() === 1) {
+            return $scoped->first();
+        }
+
+        if ($scoped->count() > 1 || $version > 1) {
+            return null;
+        }
+
+        $legacy = collect(Storage::disk('local')->files('archives/student_document'))
+            ->filter(fn (string $path): bool => str_starts_with(basename($path), $this->id.'.'))
+            ->values();
+
+        return $legacy->count() === 1 ? $legacy->first() : null;
     }
 
     /**

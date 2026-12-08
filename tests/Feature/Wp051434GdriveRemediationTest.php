@@ -9,7 +9,9 @@ use App\Jobs\UploadToGoogleDriveJob;
 use App\Models\Student;
 use App\Models\StudentDocument;
 use App\Models\User;
+use App\Services\GeminiVerificationService;
 use App\Services\GoogleDriveService;
+use Google\Service\Exception as GoogleServiceException;
 use GuzzleHttp\Client as GuzzleClient;
 use GuzzleHttp\Handler\MockHandler;
 use GuzzleHttp\HandlerStack;
@@ -85,6 +87,14 @@ class Wp051434GdriveRemediationTest extends TestCase
     private function archive(StudentDocument $document, string $content = '%PDF-1.4 remediation test'): string
     {
         $path = 'archives/student_document/'.$document->id.'.pdf';
+        Storage::disk('local')->put($path, $content);
+
+        return Storage::disk('local')->path($path);
+    }
+
+    private function archiveScoped(StudentDocument $document, int $version, string $extension, string $content = '%PDF-1.4 remediation test'): string
+    {
+        $path = StudentDocument::archivePathForVersion((string) $document->id, $version, $extension);
         Storage::disk('local')->put($path, $content);
 
         return Storage::disk('local')->path($path);
@@ -392,7 +402,7 @@ class Wp051434GdriveRemediationTest extends TestCase
     public function test_c1_06_job_uses_persisted_version_and_version_metadata(): void
     {
         $document = $this->createDocument(['upload_version' => 2]);
-        $path = $this->archive($document);
+        $path = $this->archiveScoped($document, 2, 'pdf');
         $v2Key = app(GoogleDriveService::class)->buildIdempotencyKey(self::DOC_TYPE, $document->id, 2);
 
         $history = [];
@@ -699,7 +709,7 @@ class Wp051434GdriveRemediationTest extends TestCase
         $this->assertSame(StudentDocument::STATUS_PROCESSING, $document->fresh()->status);
     }
 
-    public function test_c3_03_dispatch_failure_reverts_claim_without_counting_failure(): void
+    public function test_c3_03_dispatch_failure_reverts_claim_and_records_recovery_attempt(): void
     {
         $document = $this->createDocument();
         $this->archive($document);
@@ -716,7 +726,7 @@ class Wp051434GdriveRemediationTest extends TestCase
         $this->assertSame(StudentDocument::STATUS_AI_COMPLETED, $document->status);
         $this->assertNull($document->failure_stage);
         $this->assertSame(0, (int) $document->upload_retries);
-        $this->assertSame(0, (int) $document->recovery_attempts);
+        $this->assertSame(1, (int) $document->recovery_attempts);
     }
 
     public function test_c3_04_stale_pending_claim_is_reaped(): void
@@ -893,5 +903,453 @@ class Wp051434GdriveRemediationTest extends TestCase
         $this->assertTrue($result->isError());
         $this->assertSame('lookup_deadline_exceeded', $result->errorReason);
         $this->assertSame(1, $this->countGets($history));
+    }
+
+    // ── Final correctness regressions (WP0.5.14.3.4.2) ─────────────────
+
+    public function test_c1_11_stale_ai_job_cannot_modify_newer_version(): void
+    {
+        Storage::fake('local');
+        Queue::fake();
+
+        $document = $this->createDocument([
+            'upload_version' => 2,
+            'status' => StudentDocument::STATUS_PROCESSING,
+            'ai_verification_result' => null,
+        ]);
+        $this->archiveScoped($document, 2, 'pdf');
+
+        $tempPath = 'temp_docs/stale-ai-v1.pdf';
+        Storage::disk('local')->put($tempPath, '%PDF-1.4 stale job');
+
+        $aiCalls = 0;
+        $gemini = $this->fakeGemini(function () use (&$aiCalls): array {
+            $aiCalls++;
+
+            return ['match_score' => 99];
+        });
+
+        (new ProcessStudentDocumentJob($document->id, $tempPath, 'application/pdf', 'stale.pdf', 20, 1))->handle($gemini);
+
+        $document->refresh();
+
+        $this->assertSame(0, $aiCalls, 'Job versi lama tidak boleh memanggil AI untuk submission baru.');
+        $this->assertSame(StudentDocument::STATUS_PROCESSING, $document->status);
+        $this->assertNull($document->ai_verification_result);
+        $this->assertFalse(Storage::disk('local')->exists($tempPath));
+        Queue::assertNothingPushed();
+    }
+
+    public function test_c1_12_stale_drive_job_cannot_commit_success_over_newer_version(): void
+    {
+        Storage::fake('local');
+
+        $document = $this->createDocument([
+            'upload_version' => 1,
+            'status' => StudentDocument::STATUS_PENDING,
+        ]);
+        $this->archiveScoped($document, 1, 'pdf');
+
+        $drive = $this->recordingDrive(function () use ($document): void {
+            StudentDocument::query()->whereKey($document->id)->update([
+                'upload_version' => 2,
+                'status' => StudentDocument::STATUS_PROCESSING,
+                'gdrive_file_id' => null,
+                'gdrive_view_url' => null,
+                'ai_verification_result' => ['match_score' => 91],
+            ]);
+        });
+
+        (new UploadToGoogleDriveJob(self::DOC_TYPE, (string) $document->id, 1))->handle($drive);
+
+        $document->refresh();
+
+        $this->assertCount(1, $drive->uploads, 'Upload lama boleh selesai di Drive tetapi tidak boleh commit.');
+        $this->assertSame(StudentDocument::STATUS_PROCESSING, $document->status);
+        $this->assertNull($document->gdrive_file_id);
+        $this->assertNull($document->failure_stage);
+    }
+
+    public function test_c1_13_stale_drive_failed_callback_cannot_mark_newer_version_failed(): void
+    {
+        Storage::fake('local');
+
+        $document = $this->createDocument([
+            'upload_version' => 1,
+            'status' => StudentDocument::STATUS_PENDING,
+        ]);
+        $this->archiveScoped($document, 1, 'pdf');
+
+        $drive = $this->recordingDrive(function () use ($document): void {
+            StudentDocument::query()->whereKey($document->id)->update([
+                'upload_version' => 2,
+                'status' => StudentDocument::STATUS_PROCESSING,
+                'ai_verification_result' => ['match_score' => 88],
+            ]);
+
+            throw new RuntimeException('Permanent Google Drive 403 error');
+        });
+
+        $job = new UploadToGoogleDriveJob(self::DOC_TYPE, (string) $document->id, 1);
+
+        try {
+            $job->handle($drive);
+        } catch (RuntimeException) {
+            // expected
+        }
+
+        $job->failed(new RuntimeException('Permanent Google Drive 403 error'));
+
+        $document->refresh();
+
+        $this->assertSame(StudentDocument::STATUS_PROCESSING, $document->status);
+        $this->assertNull($document->failure_stage);
+        $this->assertNull($document->gdrive_file_id);
+    }
+
+    public function test_c2_10_pdf_to_jpg_switch_uses_active_version_archive(): void
+    {
+        Storage::fake('local');
+
+        $document = $this->createDocument([
+            'upload_version' => 2,
+            'status' => StudentDocument::STATUS_PENDING,
+        ]);
+
+        Storage::disk('local')->put('archives/student_document/'.$document->id.'.pdf', '%PDF-1.4 versi lama');
+        $this->archiveScoped($document, 2, 'jpg', 'JPEG-BYTES-VERSI-2');
+
+        $drive = $this->recordingDrive();
+
+        (new UploadToGoogleDriveJob(self::DOC_TYPE, (string) $document->id, 2))->handle($drive);
+
+        $document->refresh();
+
+        $this->assertCount(1, $drive->uploads);
+        $this->assertStringEndsWith('/v2.jpg', $drive->uploads[0]['filePath']);
+        $this->assertSame('v2.jpg', $drive->uploads[0]['originalName']);
+        $this->assertSame(StudentDocument::STATUS_UPLOADED, $document->status);
+    }
+
+    public function test_c2_11_missing_active_version_archive_never_falls_back_to_old_version(): void
+    {
+        Storage::fake('local');
+
+        $document = $this->createDocument([
+            'upload_version' => 2,
+            'status' => StudentDocument::STATUS_PENDING,
+        ]);
+
+        Storage::disk('local')->put('archives/student_document/'.$document->id.'.pdf', '%PDF-1.4 versi lama');
+
+        $drive = $this->recordingDrive();
+
+        (new UploadToGoogleDriveJob(self::DOC_TYPE, (string) $document->id, 2))->handle($drive);
+
+        $document->refresh();
+
+        $this->assertCount(0, $drive->uploads);
+        $this->assertSame(StudentDocument::STATUS_FAILED, $document->status);
+        $this->assertSame(StudentDocument::FAILURE_STAGE_ARCHIVE, $document->failure_stage);
+        $this->assertSame(StudentDocument::FAILURE_REASON_LOCAL_FILE_MISSING, $document->failure_reason);
+    }
+
+    public function test_c7_04_pending_with_valid_receipt_is_not_reaped_but_stale_receipt_is(): void
+    {
+        Storage::fake('local');
+        Queue::fake();
+        Cache::flush();
+
+        $document = $this->createDocument([
+            'status' => StudentDocument::STATUS_PENDING,
+        ], now()->subMinutes(30));
+        $this->archiveScoped($document, 1, 'pdf');
+
+        DB::table('student_documents')->where('id', $document->id)->update([
+            'gdrive_dispatch_token' => 'valid-receipt',
+            'gdrive_dispatched_at' => now(),
+        ]);
+
+        $output = $this->recovery(10);
+
+        $this->assertStringContainsString('found=0', $output);
+        Queue::assertNothingPushed();
+
+        DB::table('student_documents')->where('id', $document->id)->update([
+            'gdrive_dispatched_at' => now()->subHours(2),
+            'updated_at' => now()->subMinutes(10),
+        ]);
+
+        $output = $this->recovery(10);
+
+        $this->assertStringContainsString('dispatched=1', $output);
+        Queue::assertPushed(UploadToGoogleDriveJob::class, 1);
+    }
+
+    public function test_c8_01_exhausted_metric_excludes_active_and_non_recoverable_documents(): void
+    {
+        Storage::fake('local');
+        Queue::fake();
+        Cache::flush();
+
+        $activeUpload = $this->createDocument([
+            'status' => StudentDocument::STATUS_UPLOADING,
+            'upload_retries' => 5,
+            'recovery_attempts' => 5,
+        ]);
+        $this->archiveScoped($activeUpload, 1, 'pdf');
+
+        $processing = $this->createDocument([
+            'status' => StudentDocument::STATUS_PROCESSING,
+            'upload_retries' => 5,
+            'recovery_attempts' => 5,
+        ]);
+
+        $exhausted = $this->createDocument([
+            'status' => StudentDocument::STATUS_AI_COMPLETED,
+            'upload_retries' => 0,
+            'recovery_attempts' => 5,
+        ], now()->subMinutes(30));
+
+        $output = $this->recovery(10);
+
+        $this->assertStringContainsString('exhausted=1', $output);
+        $this->assertStringContainsString('needs_operator=1', $output);
+        $this->assertStringContainsString((string) $exhausted->id, $output);
+        $this->assertStringNotContainsString((string) $activeUpload->id, $output);
+        $this->assertStringNotContainsString((string) $processing->id, $output);
+        Queue::assertNothingPushed();
+    }
+
+    public function test_c9_01_403_rate_limit_is_transient_and_permission_denied_is_permanent(): void
+    {
+        $rateLimit = GoogleDriveService::classifyDriveException(
+            new GoogleServiceException('rate', 403, null, [['reason' => 'rateLimitExceeded']])
+        );
+        $userRateLimit = GoogleDriveService::classifyDriveException(
+            new GoogleServiceException('user rate', 403, null, [['reason' => 'userRateLimitExceeded']])
+        );
+        $permission = GoogleDriveService::classifyDriveException(
+            new GoogleServiceException('forbidden', 403, null, [['reason' => 'permissionDenied']])
+        );
+        $unauthorized = GoogleDriveService::classifyDriveException(
+            new GoogleServiceException('unauthorized', 401)
+        );
+        $tooMany = GoogleDriveService::classifyDriveException(
+            new GoogleServiceException('too many', 429)
+        );
+
+        $this->assertTrue($rateLimit['transient']);
+        $this->assertSame('http_403_rate_limit', $rateLimit['reason']);
+        $this->assertTrue($userRateLimit['transient']);
+        $this->assertFalse($permission['transient']);
+        $this->assertSame('http_403', $permission['reason']);
+        $this->assertFalse($unauthorized['transient']);
+        $this->assertTrue($tooMany['transient']);
+    }
+
+    public function test_c10_01_sync_ai_failure_is_preserved_by_dispatch_catch(): void
+    {
+        Storage::fake('local');
+
+        $user = $this->actingEditor();
+        $student = Student::factory()->create();
+
+        $this->mock(Dispatcher::class, function ($mock) use ($student): void {
+            $mock->shouldReceive('dispatch')->andReturnUsing(function () use ($student): void {
+                $document = StudentDocument::query()->where('student_id', $student->id)->firstOrFail();
+                $document->update([
+                    'status' => StudentDocument::STATUS_FAILED,
+                    'failure_stage' => StudentDocument::FAILURE_STAGE_AI,
+                    'failure_reason' => StudentDocument::FAILURE_REASON_AI_FAILED,
+                    'ai_verification_result' => ['error' => 'AI gagal nyata'],
+                ]);
+
+                throw new RuntimeException('sync queue failure');
+            });
+        });
+
+        try {
+            $this->actingAs($user)->post('/students/'.$student->id.'/documents', [
+                'document_type' => 'akta_kelahiran',
+                'file' => UploadedFile::fake()->create('akta.pdf', 100, 'application/pdf'),
+            ]);
+        } catch (\Throwable) {
+            // Exception dispatch diteruskan controller; state yang diuji ada di DB.
+        }
+
+        $document = StudentDocument::query()->where('student_id', $student->id)->firstOrFail();
+
+        $this->assertSame(StudentDocument::STATUS_FAILED, $document->status);
+        $this->assertSame(StudentDocument::FAILURE_STAGE_AI, $document->failure_stage);
+        $this->assertSame(StudentDocument::FAILURE_REASON_AI_FAILED, $document->failure_reason);
+        $this->assertNotSame(StudentDocument::FAILURE_REASON_QUEUE_UNAVAILABLE, $document->failure_reason);
+        $this->assertCount(1, Storage::disk('local')->files('temp_docs'), 'File sementara yang masih diperlukan tidak boleh dihapus.');
+    }
+
+    public function test_c4_01_manual_retry_routes_ai_failure_to_ai_job_and_resets_counters(): void
+    {
+        Storage::fake('local');
+        Queue::fake();
+
+        $user = $this->actingEditor();
+        $document = $this->createDocument([
+            'status' => StudentDocument::STATUS_FAILED,
+            'failure_stage' => StudentDocument::FAILURE_STAGE_AI,
+            'failure_reason' => StudentDocument::FAILURE_REASON_AI_FAILED,
+            'ai_verification_result' => ['error' => 'AI gagal'],
+            'upload_retries' => 2,
+            'recovery_attempts' => 3,
+        ]);
+        $this->archiveScoped($document, 1, 'pdf');
+
+        $this->actingAs($user)
+            ->post('/documents/student_document/'.$document->id.'/retry')
+            ->assertRedirect();
+
+        $document->refresh();
+
+        $this->assertSame(StudentDocument::STATUS_PROCESSING, $document->status);
+        $this->assertSame(1, $document->currentUploadVersion());
+        $this->assertSame(0, (int) $document->upload_retries);
+        $this->assertSame(0, (int) $document->recovery_attempts);
+        $this->assertNull($document->failure_stage);
+        Queue::assertPushed(ProcessStudentDocumentJob::class, 1);
+        Queue::assertNotPushed(UploadToGoogleDriveJob::class);
+        $this->assertCount(1, Storage::disk('local')->files('temp_docs'));
+    }
+
+    public function test_c4_02_manual_retry_routes_drive_failure_to_upload_job_same_version(): void
+    {
+        Storage::fake('local');
+        Queue::fake();
+
+        $user = $this->actingEditor();
+        $document = $this->createDocument([
+            'upload_version' => 2,
+            'status' => StudentDocument::STATUS_FAILED,
+            'failure_stage' => StudentDocument::FAILURE_STAGE_DRIVE,
+            'failure_reason' => StudentDocument::FAILURE_REASON_DRIVE_TRANSIENT,
+            'upload_retries' => 2,
+            'recovery_attempts' => 3,
+        ]);
+        $this->archiveScoped($document, 2, 'pdf');
+
+        $this->actingAs($user)
+            ->post('/documents/student_document/'.$document->id.'/retry')
+            ->assertRedirect();
+
+        $document->refresh();
+
+        $this->assertSame(StudentDocument::STATUS_PENDING, $document->status);
+        $this->assertSame(2, $document->currentUploadVersion());
+        $this->assertSame(0, (int) $document->upload_retries);
+        $this->assertSame(0, (int) $document->recovery_attempts);
+        $this->assertNull($document->failure_stage);
+        $this->assertNotNull($document->gdrive_dispatch_token);
+        Queue::assertPushed(UploadToGoogleDriveJob::class, 1);
+        Queue::assertNotPushed(ProcessStudentDocumentJob::class);
+    }
+
+    public function test_c4_03_manual_retry_without_active_archive_blocks_drive_only_dispatch(): void
+    {
+        Storage::fake('local');
+        Queue::fake();
+
+        $user = $this->actingEditor();
+        $document = $this->createDocument([
+            'upload_version' => 2,
+            'status' => StudentDocument::STATUS_FAILED,
+            'failure_stage' => StudentDocument::FAILURE_STAGE_DRIVE,
+            'failure_reason' => StudentDocument::FAILURE_REASON_DRIVE_TRANSIENT,
+        ]);
+
+        Storage::disk('local')->put('archives/student_document/'.$document->id.'.pdf', '%PDF-1.4 versi lama');
+
+        $this->actingAs($user)
+            ->post('/documents/student_document/'.$document->id.'/retry')
+            ->assertRedirect()
+            ->assertSessionHas('error');
+
+        $document->refresh();
+
+        $this->assertSame(StudentDocument::STATUS_FAILED, $document->status);
+        $this->assertSame(2, $document->currentUploadVersion());
+        Queue::assertNothingPushed();
+    }
+
+    public function test_c2_12_archive_show_resolves_version_scoped_student_archive(): void
+    {
+        Storage::fake('local');
+
+        $user = User::factory()->create();
+        $user->givePermissionTo(Permission::findOrCreate('view_student_documents', 'web'));
+
+        $document = $this->createDocument(['upload_version' => 2]);
+        $this->archiveScoped($document, 2, 'pdf', '%PDF-1.4 versi dua');
+
+        $this->actingAs($user)
+            ->get('/archives/student_document/'.$document->id.'.pdf')
+            ->assertOk();
+    }
+
+    private function fakeGemini(callable $callback): GeminiVerificationService
+    {
+        return new class($callback) extends GeminiVerificationService
+        {
+            /** @var callable */
+            private $callback;
+
+            public function __construct(callable $callback)
+            {
+                $this->callback = $callback;
+            }
+
+            public function verifyDocument(string $filePath, string $mimeType, array $currentData): ?array
+            {
+                return ($this->callback)($filePath, $mimeType, $currentData);
+            }
+        };
+    }
+
+    private function recordingDrive(?callable $onUpload = null): GoogleDriveService
+    {
+        return new class($onUpload) extends GoogleDriveService
+        {
+            /** @var array<int, array<string, mixed>> */
+            public array $uploads = [];
+
+            /** @var callable|null */
+            private $onUpload;
+
+            public function __construct(?callable $onUpload = null)
+            {
+                $this->onUpload = $onUpload;
+            }
+
+            public function ensureFolderPath(string $path): ?string
+            {
+                return 'folder-id';
+            }
+
+            public function resolveArchivePath(string $type, object $model): string
+            {
+                return 'ARSIP/TEST';
+            }
+
+            public function uploadFile(string $filePath, string $mimeType, string $originalName, ?string $folderId = null): ?array
+            {
+                $this->uploads[] = compact('filePath', 'mimeType', 'originalName', 'folderId');
+
+                if ($this->onUpload !== null) {
+                    ($this->onUpload)($filePath, $mimeType, $originalName);
+                }
+
+                return [
+                    'gdrive_file_id' => 'file-final',
+                    'gdrive_view_url' => 'https://drive.test/file-final',
+                ];
+            }
+        };
     }
 }

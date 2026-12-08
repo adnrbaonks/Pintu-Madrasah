@@ -3,6 +3,7 @@
 namespace App\Http\Controllers;
 
 use App\Http\Resources\ArchiveAccessLogResource;
+use App\Jobs\ProcessStudentDocumentJob;
 use App\Jobs\UploadToGoogleDriveJob;
 use App\Models\AcademicYear;
 use App\Models\Archive;
@@ -15,9 +16,12 @@ use App\Models\Student;
 use App\Models\StudentDocument;
 use App\Models\StudentMutation;
 use App\Services\ArchiveService;
+use App\Support\SensitiveDataRedactor;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
 use Inertia\Inertia;
 use Inertia\Response;
 use Symfony\Component\HttpFoundation\BinaryFileResponse;
@@ -402,9 +406,14 @@ class ArchiveController extends Controller
             abort(403, 'Anda tidak memiliki hak akses untuk membuka dokumen ini.');
         }
 
-        $path = "archives/{$type}/{$cleanFilename}";
+        if ($type === 'student_document') {
+            $document = StudentDocument::find(pathinfo($cleanFilename, PATHINFO_FILENAME));
+            $path = $document?->findArchivePath();
+        } else {
+            $path = "archives/{$type}/{$cleanFilename}";
+        }
 
-        if (! Storage::disk('local')->exists($path)) {
+        if (! is_string($path) || ! Storage::disk('local')->exists($path)) {
             abort(404, 'File not found or has been uploaded to Google Drive.');
         }
 
@@ -439,9 +448,7 @@ class ArchiveController extends Controller
             $model->update(['document_status' => 'pending', 'upload_retries' => 0]);
             UploadToGoogleDriveJob::dispatch('mutation', $model->id);
         } elseif ($type === 'student_document') {
-            $model = StudentDocument::findOrFail($id);
-            $model->update(['status' => 'pending', 'upload_retries' => 0]);
-            UploadToGoogleDriveJob::dispatch('student_document', $model->id);
+            return $this->retryStudentDocument($id);
         } elseif ($type === 'staff_document') {
             $model = StaffDocument::findOrFail($id);
             $model->update(['status' => 'pending', 'upload_retries' => 0]);
@@ -455,5 +462,192 @@ class ArchiveController extends Controller
         }
 
         return redirect()->back()->with('success', 'Upload ulang sedang diproses di latar belakang.');
+    }
+
+    /**
+     * Retry dokumen siswa dengan routing berdasarkan failure_stage.
+     *
+     * - AI/dispatch tanpa hasil AI: salin arsip versi aktif ke temp dan jalankan
+     *   ulang job AI (bukan Drive-only job tanpa input).
+     * - Drive/reconciliation: upload arsip versi aktif yang sama.
+     * - Arsip/validasi/sumber hilang: minta unggah ulang; tidak pernah menjalankan
+     *   Drive-only job tanpa file.
+     *
+     * Counter hanya direset setelah klaim atomik berhasil, dan klaim selalu
+     * menyertakan versi + state yang dibaca sehingga klik berulang atau re-upload
+     * bersamaan tidak menghasilkan dispatch ganda.
+     */
+    private function retryStudentDocument(string $id): RedirectResponse
+    {
+        $observed = StudentDocument::findOrFail($id);
+        $version = $observed->currentUploadVersion();
+
+        if (filled($observed->gdrive_file_id) && $observed->status === StudentDocument::STATUS_UPLOADED) {
+            return redirect()->back()->with('info', 'Dokumen sudah berhasil diunggah ke Google Drive.');
+        }
+
+        if (in_array($observed->status, [
+            StudentDocument::STATUS_PROCESSING,
+            StudentDocument::STATUS_UPLOADING,
+            StudentDocument::STATUS_PENDING,
+        ], true)) {
+            return redirect()->back()->with('info', 'Dokumen sedang diproses; percobaan ulang diabaikan.');
+        }
+
+        if ($observed->status !== StudentDocument::STATUS_FAILED) {
+            return redirect()->back()->with('info', 'Dokumen tidak berada pada status yang dapat diproses ulang.');
+        }
+
+        $archivePath = $observed->findArchivePath($version);
+        if ($archivePath === null || ! Storage::disk('local')->exists($archivePath)) {
+            return redirect()->back()->with(
+                'error',
+                'Arsip versi aktif tidak ditemukan. Unggah ulang dokumen asli; retry Drive tanpa file tidak dijalankan.'
+            );
+        }
+
+        $hasValidAiResult = is_array($observed->ai_verification_result)
+            && ! array_key_exists('error', $observed->ai_verification_result);
+
+        $isAiStage = $observed->failure_stage === StudentDocument::FAILURE_STAGE_AI
+            || $observed->failure_reason === StudentDocument::FAILURE_REASON_AI_FAILED
+            || ! $hasValidAiResult;
+
+        if ($observed->failure_stage === StudentDocument::FAILURE_STAGE_VALIDATION) {
+            return redirect()->back()->with(
+                'error',
+                'Dokumen gagal validasi. Unggah ulang dokumen asli untuk diproses kembali.'
+            );
+        }
+
+        if ($isAiStage) {
+            return $this->retryStudentDocumentAi($observed, $version, $archivePath);
+        }
+
+        return $this->retryStudentDocumentDrive($observed, $version);
+    }
+
+    private function retryStudentDocumentAi(StudentDocument $observed, int $version, string $archivePath): RedirectResponse
+    {
+        $extension = strtolower((string) pathinfo($archivePath, PATHINFO_EXTENSION)) ?: 'pdf';
+        $tempPath = 'temp_docs/'.Str::random(40).'.'.$extension;
+
+        if (! Storage::disk('local')->copy($archivePath, $tempPath)) {
+            return redirect()->back()->with('error', 'Gagal menyiapkan salinan arsip untuk diproses ulang.');
+        }
+
+        $claimed = StudentDocument::query()
+            ->whereKey($observed->id)
+            ->where('upload_version', $version)
+            ->where('status', StudentDocument::STATUS_FAILED)
+            ->where('updated_at', $observed->updated_at?->toDateTimeString())
+            ->update([
+                'status' => StudentDocument::STATUS_PROCESSING,
+                'upload_retries' => 0,
+                'recovery_attempts' => 0,
+                'failure_stage' => null,
+                'failure_reason' => null,
+                'gdrive_dispatch_token' => null,
+                'gdrive_dispatched_at' => null,
+                'updated_at' => now(),
+            ]);
+
+        if ($claimed === 0) {
+            Storage::disk('local')->delete($tempPath);
+
+            return redirect()->back()->with('info', 'Dokumen sudah diproses oleh permintaan lain.');
+        }
+
+        try {
+            ProcessStudentDocumentJob::dispatch(
+                $observed->id,
+                $tempPath,
+                (string) (mime_content_type(Storage::disk('local')->path($tempPath)) ?: 'application/octet-stream'),
+                basename($archivePath),
+                (int) Storage::disk('local')->size($tempPath),
+                $version
+            );
+        } catch (\Throwable $e) {
+            $reverted = StudentDocument::query()
+                ->whereKey($observed->id)
+                ->where('upload_version', $version)
+                ->where('status', StudentDocument::STATUS_PROCESSING)
+                ->update([
+                    'status' => StudentDocument::STATUS_FAILED,
+                    'failure_stage' => StudentDocument::FAILURE_STAGE_DISPATCH,
+                    'failure_reason' => StudentDocument::FAILURE_REASON_QUEUE_UNAVAILABLE,
+                ]);
+
+            if ($reverted > 0) {
+                Storage::disk('local')->delete($tempPath);
+            }
+
+            Log::error('[ARCHIVE] Retry AI gagal dispatch', [
+                'document_id' => $observed->id,
+                'upload_version' => $version,
+                'exception' => SensitiveDataRedactor::redactThrowable($e, 240),
+            ]);
+
+            return redirect()->back()->with('error', 'Gagal menjadwalkan pemrosesan ulang dokumen.');
+        }
+
+        return redirect()->back()->with('success', 'Pemrosesan ulang dokumen sedang dijalankan.');
+    }
+
+    private function retryStudentDocumentDrive(StudentDocument $observed, int $version): RedirectResponse
+    {
+        $dispatchToken = (string) Str::uuid();
+        $previousState = [
+            'status' => $observed->status,
+            'failure_stage' => $observed->failure_stage,
+            'failure_reason' => $observed->failure_reason,
+        ];
+
+        $claimed = StudentDocument::query()
+            ->whereKey($observed->id)
+            ->where('upload_version', $version)
+            ->where('status', StudentDocument::STATUS_FAILED)
+            ->where('updated_at', $observed->updated_at?->toDateTimeString())
+            ->update([
+                'status' => StudentDocument::STATUS_PENDING,
+                'upload_retries' => 0,
+                'recovery_attempts' => 0,
+                'failure_stage' => null,
+                'failure_reason' => null,
+                'gdrive_dispatch_token' => $dispatchToken,
+                'gdrive_dispatched_at' => now(),
+                'updated_at' => now(),
+            ]);
+
+        if ($claimed === 0) {
+            return redirect()->back()->with('info', 'Dokumen sudah diproses oleh permintaan lain.');
+        }
+
+        try {
+            UploadToGoogleDriveJob::dispatch('student_document', $observed->id, $version, $dispatchToken);
+        } catch (\Throwable $e) {
+            StudentDocument::query()
+                ->whereKey($observed->id)
+                ->where('upload_version', $version)
+                ->where('status', StudentDocument::STATUS_PENDING)
+                ->where('gdrive_dispatch_token', $dispatchToken)
+                ->update([
+                    'status' => $previousState['status'],
+                    'failure_stage' => $previousState['failure_stage'],
+                    'failure_reason' => $previousState['failure_reason'],
+                    'gdrive_dispatch_token' => null,
+                    'gdrive_dispatched_at' => null,
+                ]);
+
+            Log::error('[ARCHIVE] Retry Drive gagal dispatch', [
+                'document_id' => $observed->id,
+                'upload_version' => $version,
+                'exception' => SensitiveDataRedactor::redactThrowable($e, 240),
+            ]);
+
+            return redirect()->back()->with('error', 'Gagal menjadwalkan unggah ulang ke Google Drive.');
+        }
+
+        return redirect()->back()->with('success', 'Upload ulang ke Google Drive sedang diproses.');
     }
 }

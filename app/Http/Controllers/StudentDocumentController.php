@@ -5,6 +5,7 @@ namespace App\Http\Controllers;
 use App\Jobs\ProcessStudentDocumentJob;
 use App\Models\Student;
 use App\Models\StudentDocument;
+use App\Support\SensitiveDataRedactor;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
@@ -85,6 +86,8 @@ class StudentDocumentController extends Controller
                 'upload_version' => $nextVersion,
                 'failure_stage' => null,
                 'failure_reason' => null,
+                'gdrive_dispatch_token' => null,
+                'gdrive_dispatched_at' => null,
                 'previous_gdrive_file_id' => $previousFileId ?: $existing->previous_gdrive_file_id,
                 'previous_gdrive_view_url' => $previousFileId ? $existing->gdrive_view_url : $existing->previous_gdrive_view_url,
                 'superseded_at' => $previousFileId ? now() : $existing->superseded_at,
@@ -93,28 +96,44 @@ class StudentDocumentController extends Controller
             return $existing;
         });
 
-        // Dispatch background job
+        $version = $document->currentUploadVersion();
+
+        // Dispatch background job dengan snapshot versi agar job lama tidak
+        // dapat memproses submission yang lebih baru.
         try {
             ProcessStudentDocumentJob::dispatch(
-                $document->id, // Pass document ID instead of just student ID
+                $document->id,
                 $path,
                 $mimeType,
                 $originalName,
-                $fileSize
+                $fileSize,
+                $version
             );
         } catch (\Throwable $e) {
-            $document->update([
-                'status' => StudentDocument::STATUS_FAILED,
-                'failure_stage' => StudentDocument::FAILURE_STAGE_DISPATCH,
-                'failure_reason' => StudentDocument::FAILURE_REASON_QUEUE_UNAVAILABLE,
-            ]);
+            // Dengan QUEUE_CONNECTION=sync job berjalan inline dan bisa sudah
+            // menulis kegagalan AI/Drive yang nyata. Jangan timpa dengan
+            // dispatch/queue_unavailable kecuali dokumen memang belum diproses.
+            $claimed = StudentDocument::query()
+                ->whereKey($document->id)
+                ->where('status', StudentDocument::STATUS_PROCESSING)
+                ->whereNull('failure_stage')
+                ->where('upload_version', $version)
+                ->update([
+                    'status' => StudentDocument::STATUS_FAILED,
+                    'failure_stage' => StudentDocument::FAILURE_STAGE_DISPATCH,
+                    'failure_reason' => StudentDocument::FAILURE_REASON_QUEUE_UNAVAILABLE,
+                ]);
 
-            Storage::disk('local')->delete($path);
+            if ($claimed > 0) {
+                Storage::disk('local')->delete($path);
+            }
 
             Log::error('[UPLOAD] Gagal mengirim job pemrosesan dokumen siswa ke queue', [
                 'document_id' => $document->id,
+                'upload_version' => $version,
+                'failure_preserved' => $claimed === 0,
                 'exception_class' => $e::class,
-                'exception' => mb_substr(preg_replace('/([?&](?:key|access_token|refresh_token|client_secret)=)[^&\s]+/i', '$1[REDACTED]', $e->getMessage()) ?? '', 0, 240),
+                'exception' => SensitiveDataRedactor::redactThrowable($e, 240),
             ]);
 
             throw $e;
