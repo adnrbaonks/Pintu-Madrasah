@@ -2,13 +2,18 @@
 
 namespace App\Jobs;
 
+use App\Exceptions\GoogleDriveLookupException;
 use App\Models\PpdbDocument;
 use App\Models\StaffDocument;
 use App\Models\Student;
 use App\Models\StudentDocument;
 use App\Models\StudentMutation;
 use App\Services\GoogleDriveService;
+use App\Support\SensitiveDataRedactor;
 use DateTimeInterface;
+use Google\Service\Exception;
+use GuzzleHttp\Exception\ConnectException;
+use GuzzleHttp\Exception\RequestException;
 use Illuminate\Bus\Queueable;
 use Illuminate\Cache\RedisStore;
 use Illuminate\Contracts\Cache\Lock;
@@ -52,13 +57,27 @@ class UploadToGoogleDriveJob implements ShouldQueue
 
     private ?string $activeLeaseToken = null;
 
+    /** Versi submission yang diharapkan saat job di-dispatch (snapshot). */
+    protected ?int $uploadVersion = null;
+
+    /** Token bukti dispatch yang diharapkan saat job di-dispatch (snapshot). */
+    protected ?string $dispatchToken = null;
+
+    /** Versi yang benar-benar diklaim oleh worker ini. */
+    private ?int $claimedVersion = null;
+
+    /** Token dispatch yang terlihat saat worker ini melakukan claim. */
+    private ?string $claimedDispatchToken = null;
+
     /**
      * Create a new job instance.
      */
-    public function __construct(string $type, string $modelId)
+    public function __construct(string $type, string $modelId, ?int $uploadVersion = null, ?string $dispatchToken = null)
     {
         $this->type = $type;
         $this->modelId = $modelId;
+        $this->uploadVersion = $uploadVersion;
+        $this->dispatchToken = $dispatchToken;
     }
 
     /**
@@ -113,8 +132,20 @@ class UploadToGoogleDriveJob implements ShouldQueue
                     return ['state' => 'already_uploaded', 'model' => $model];
                 }
 
+                if (! $this->isDispatchSnapshotCurrent($model)) {
+                    return ['state' => 'stale', 'model' => $model];
+                }
+
+                $this->claimedVersion = $this->type === 'student_document' && $model instanceof StudentDocument
+                    ? $model->currentUploadVersion()
+                    : null;
+                $this->claimedDispatchToken = $this->type === 'student_document' && $model instanceof StudentDocument
+                    ? $model->gdrive_dispatch_token
+                    : null;
+
                 $this->updateStatus($model, 'uploading');
                 $this->incrementRetries($model);
+                $this->clearFailureFields($model);
 
                 return ['state' => 'claimed', 'model' => $model->fresh()];
             });
@@ -131,12 +162,22 @@ class UploadToGoogleDriveJob implements ShouldQueue
                 return;
             }
 
+            if ($claim['state'] === 'stale') {
+                Log::warning("UploadToGoogleDriveJob: Job usang (versi/token dispatch sudah berubah); tidak ada perubahan status. Type: {$this->type}, ID: {$this->modelId}");
+
+                return;
+            }
+
             $model = $claim['model'];
             $localPath = $this->getLocalPath($model);
 
             if (! $localPath || ! Storage::disk('local')->exists($localPath)) {
                 Log::error("UploadToGoogleDriveJob: Local file not found. Path: {$localPath}");
-                $this->markFailedIfStillOwned($leaseToken);
+                $this->markFailedIfStillOwned(
+                    $leaseToken,
+                    StudentDocument::FAILURE_STAGE_ARCHIVE,
+                    StudentDocument::FAILURE_REASON_LOCAL_FILE_MISSING
+                );
 
                 return;
             }
@@ -144,7 +185,17 @@ class UploadToGoogleDriveJob implements ShouldQueue
             $absolutePath = Storage::disk('local')->path($localPath);
             $fileName = basename($localPath);
             $mimeType = mime_content_type($absolutePath) ?: 'application/octet-stream';
-            $idempotencyKey = $driveService->buildIdempotencyKey($this->type, $this->modelId);
+            $version = $this->type === 'student_document' && $model instanceof StudentDocument
+                ? ($this->claimedVersion ?? $model->currentUploadVersion())
+                : null;
+            $idempotencyKey = $driveService->buildIdempotencyKey($this->type, $this->modelId, $version);
+            $metadata = [
+                'pintu_doc_type' => $this->type,
+                'pintu_doc_id' => $this->modelId,
+            ];
+            if ($version !== null && $version > 1) {
+                $metadata[GoogleDriveService::VERSION_PROPERTY_KEY] = (string) $version;
+            }
 
             try {
                 if (! $this->refreshLeaseIfOwned($leaseToken, $lockTtl)) {
@@ -169,10 +220,7 @@ class UploadToGoogleDriveJob implements ShouldQueue
                     $fileName,
                     $folderId,
                     $idempotencyKey,
-                    [
-                        'pintu_doc_type' => $this->type,
-                        'pintu_doc_id' => $this->modelId,
-                    ]
+                    $metadata
                 );
 
                 if (! is_array($driveFile) || ! isset($driveFile['gdrive_file_id'])) {
@@ -191,7 +239,7 @@ class UploadToGoogleDriveJob implements ShouldQueue
                     ]);
                 }
             } catch (Throwable $e) {
-                Log::error('UploadToGoogleDriveJob: Upload failed - '.$e->getMessage(), [
+                Log::error('UploadToGoogleDriveJob: Upload failed - '.SensitiveDataRedactor::redactThrowable($e), [
                     'type' => $this->type,
                     'model_id' => $this->modelId,
                 ]);
@@ -210,16 +258,34 @@ class UploadToGoogleDriveJob implements ShouldQueue
                 return;
             }
 
+            if ($this->type === 'student_document') {
+                if ($this->claimedVersion !== null && ! $this->isClaimStillCurrent($model)) {
+                    Log::warning("UploadToGoogleDriveJob: Callback failed() usang; versi/token dokumen sudah berubah. Type: {$this->type}, ID: {$this->modelId}");
+
+                    return;
+                }
+
+                // Job dengan snapshot versi tetapi tidak pernah memegang claim
+                // tidak boleh menandai kegagalan milik submission lain.
+                if ($this->claimedVersion === null && $this->uploadVersion !== null) {
+                    return;
+                }
+            }
+
             if ($this->hasActiveForeignLease()) {
                 Log::warning("UploadToGoogleDriveJob: Callback failed() dilewati karena worker lain masih memegang lease aktif. Type: {$this->type}, ID: {$this->modelId}", [
-                    'error' => $exception->getMessage(),
+                    'error' => SensitiveDataRedactor::redactThrowable($exception),
                 ]);
 
                 return;
             }
 
-            $this->updateStatus($model, 'failed');
-            Log::error("UploadToGoogleDriveJob: Job failed completely after retries. Type: {$this->type}, ID: {$this->modelId}. Error: ".$exception->getMessage());
+            [$stage, $reason] = $this->classifyFailure($exception);
+            $this->markFailure($model, $stage, $reason);
+
+            Log::error(
+                "UploadToGoogleDriveJob: Job failed completely after retries. Type: {$this->type}, ID: {$this->modelId}, stage: {$stage}, reason: {$reason}. Error: ".SensitiveDataRedactor::redactThrowable($exception)
+            );
         });
     }
 
@@ -340,21 +406,85 @@ class UploadToGoogleDriveJob implements ShouldQueue
                 return false;
             }
 
+            if (! $this->isClaimStillCurrent($lockedModel)) {
+                return false;
+            }
+
             $this->updateSuccess($lockedModel, $fileId, $viewUrl);
 
             return true;
         });
     }
 
-    protected function markFailedIfStillOwned(string $leaseToken): void
+    /**
+     * Pastikan snapshot dispatch (versi + token) masih menunjuk submission yang
+     * sama. Dipakai sebelum claim dan sebelum setiap commit kegagalan/sukses.
+     */
+    private function isDispatchSnapshotCurrent(Model $model): bool
     {
-        DB::transaction(function () use ($leaseToken): void {
+        if ($this->type !== 'student_document' || ! $model instanceof StudentDocument) {
+            return true;
+        }
+
+        if ($this->uploadVersion !== null && $model->currentUploadVersion() !== $this->uploadVersion) {
+            return false;
+        }
+
+        if ($this->dispatchToken !== null
+            && ! hash_equals($this->dispatchToken, (string) ($model->gdrive_dispatch_token ?? ''))) {
+            return false;
+        }
+
+        return true;
+    }
+
+    /**
+     * Verifikasi bahwa worker ini masih berhak menulis hasil untuk claim-nya:
+     * versi dan token dispatch tidak berubah, dan status masih `uploading`.
+     */
+    private function isClaimStillCurrent(Model $model, bool $requireUploading = true): bool
+    {
+        if ($this->type !== 'student_document' || ! $model instanceof StudentDocument) {
+            return true;
+        }
+
+        if ($this->claimedVersion === null || $model->currentUploadVersion() !== $this->claimedVersion) {
+            return false;
+        }
+
+        $currentToken = (string) ($model->gdrive_dispatch_token ?? '');
+
+        if ($this->claimedDispatchToken !== null) {
+            if (! hash_equals($this->claimedDispatchToken, $currentToken)) {
+                return false;
+            }
+        } elseif ($currentToken !== '') {
+            // Token dirotasi oleh re-upload/recovery setelah claim ini.
+            return false;
+        }
+
+        return ! $requireUploading || $model->status === StudentDocument::STATUS_UPLOADING;
+    }
+
+    protected function markFailedIfStillOwned(string $leaseToken, ?string $stage = null, ?string $reason = null): void
+    {
+        DB::transaction(function () use ($leaseToken, $stage, $reason): void {
             $lockedModel = $this->getLockedModel();
             if (! $lockedModel || $this->isAlreadyUploaded($lockedModel)) {
                 return;
             }
 
             if (! $this->isStillLockOwner($leaseToken)) {
+                return;
+            }
+
+            if (! $this->isClaimStillCurrent($lockedModel)) {
+                return;
+            }
+
+            if ($stage !== null && $reason !== null) {
+                $this->markFailure($lockedModel, $stage, $reason);
+
                 return;
             }
 
@@ -371,7 +501,7 @@ class UploadToGoogleDriveJob implements ShouldQueue
         $lock->release();
     }
 
-    protected function getModel()
+    protected function getModel(): ?Model
     {
         return match ($this->type) {
             'ppdb' => PpdbDocument::find($this->modelId),
@@ -407,7 +537,7 @@ class UploadToGoogleDriveJob implements ShouldQueue
         };
     }
 
-    protected function getLocalPath($model): ?string
+    protected function getLocalPath(Model $model): ?string
     {
         return match ($this->type) {
             'ppdb' => $model->file_path,
@@ -420,18 +550,18 @@ class UploadToGoogleDriveJob implements ShouldQueue
     }
 
     /**
-     * Cari berkas arsip dokumen siswa dengan ekstensi aslinya.
+     * Resolusi arsip dokumen siswa untuk versi yang diklaim job ini.
      *
-     * ProcessStudentDocumentJob menyimpan berkas sebagai
-     * archives/student_document/{id}.{ext}; ekstensi tidak selalu pdf.
+     * Model memilih arsip version-scoped; fallback legacy hanya untuk versi 1
+     * dan hanya bila tepat satu kandidat ada. Versi lain tidak pernah memakai
+     * file milik versi yang berbeda.
      */
     protected function findStudentDocumentPath(StudentDocument $model): ?string
     {
-        return collect(Storage::disk('local')->files('archives/student_document'))
-            ->first(fn (string $path) => str_starts_with(basename($path), $model->id.'.'));
+        return $model->findArchivePath($this->claimedVersion);
     }
 
-    protected function updateStatus($model, string $status): void
+    protected function updateStatus(Model $model, string $status): void
     {
         match ($this->type) {
             'ppdb', 'student_document', 'staff_document' => $model->update(['status' => $status]),
@@ -440,7 +570,7 @@ class UploadToGoogleDriveJob implements ShouldQueue
         };
     }
 
-    protected function incrementRetries($model): void
+    protected function incrementRetries(Model $model): void
     {
         match ($this->type) {
             'ppdb', 'student_document', 'staff_document', 'mutation' => $model->increment('upload_retries'),
@@ -448,13 +578,22 @@ class UploadToGoogleDriveJob implements ShouldQueue
         };
     }
 
-    protected function updateSuccess($model, string $fileId, string $viewUrl): void
+    protected function updateSuccess(Model $model, string $fileId, string $viewUrl): void
     {
         match ($this->type) {
-            'ppdb', 'student_document', 'staff_document' => $model->update([
+            'ppdb', 'staff_document' => $model->update([
                 'gdrive_file_id' => $fileId,
                 'gdrive_view_url' => $viewUrl,
                 'status' => 'uploaded',
+            ]),
+            'student_document' => $model->update([
+                'gdrive_file_id' => $fileId,
+                'gdrive_view_url' => $viewUrl,
+                'status' => 'uploaded',
+                'failure_stage' => null,
+                'failure_reason' => null,
+                'gdrive_dispatch_token' => null,
+                'gdrive_dispatched_at' => null,
             ]),
             'mutation' => $model->update([
                 'gdrive_file_id' => $fileId,
@@ -467,5 +606,88 @@ class UploadToGoogleDriveJob implements ShouldQueue
                 'photo_upload_status' => 'uploaded',
             ]),
         };
+    }
+
+    /**
+     * Bersihkan klasifikasi kegagalan saat percobaan baru dimulai.
+     */
+    protected function clearFailureFields(Model $model): void
+    {
+        if ($this->type !== 'student_document') {
+            return;
+        }
+
+        $model->update(['failure_stage' => null, 'failure_reason' => null]);
+    }
+
+    protected function markFailure(Model $model, string $stage, string $reason): void
+    {
+        if ($this->type !== 'student_document') {
+            $this->updateStatus($model, 'failed');
+
+            return;
+        }
+
+        $model->update([
+            'status' => 'failed',
+            'failure_stage' => mb_substr($stage, 0, 32),
+            'failure_reason' => mb_substr($reason, 0, 64),
+        ]);
+    }
+
+    /**
+     * Klasifikasikan kegagalan akhir menjadi stage/reason yang dapat dipakai
+     * recovery. Hanya `drive` + `drive_transient` yang dipulihkan otomatis.
+     *
+     * @return array{0: string, 1: string}
+     */
+    protected function classifyFailure(Throwable $exception): array
+    {
+        if (
+            $exception instanceof GoogleDriveLookupException
+            || $exception instanceof Exception
+            || $exception instanceof RequestException
+            || $exception instanceof ConnectException
+        ) {
+            $classified = GoogleDriveService::classifyDriveException($exception);
+
+            return [
+                StudentDocument::FAILURE_STAGE_DRIVE,
+                $classified['transient']
+                    ? StudentDocument::FAILURE_REASON_DRIVE_TRANSIENT
+                    : StudentDocument::FAILURE_REASON_DRIVE_PERMANENT,
+            ];
+        }
+
+        $message = strtolower($exception->getMessage());
+
+        if (preg_match('/\brate\s*limit\b|\bquota\s+exceeded\b/i', $message) === 1) {
+            return [StudentDocument::FAILURE_STAGE_DRIVE, StudentDocument::FAILURE_REASON_DRIVE_TRANSIENT];
+        }
+
+        if (
+            str_contains($message, 'invalid response')
+            || str_contains($message, 'metadata')
+            || str_contains($message, 'unauthorized')
+            || str_contains($message, 'forbidden')
+            || str_contains($message, 'permission denied')
+            || str_contains($message, 'invalid credentials')
+            || preg_match('/\b(?:401|403)\b/', $message) === 1
+        ) {
+            return [StudentDocument::FAILURE_STAGE_DRIVE, StudentDocument::FAILURE_REASON_DRIVE_PERMANENT];
+        }
+
+        if (
+            str_contains($message, 'timeout')
+            || str_contains($message, 'timed out')
+            || str_contains($message, 'connection')
+            || str_contains($message, 'network')
+            || str_contains($message, 'temporarily')
+            || preg_match('/\b(?:429|500|502|503|504)\b/', $message) === 1
+        ) {
+            return [StudentDocument::FAILURE_STAGE_DRIVE, StudentDocument::FAILURE_REASON_DRIVE_TRANSIENT];
+        }
+
+        return [StudentDocument::FAILURE_STAGE_DRIVE, StudentDocument::FAILURE_REASON_DRIVE_PERMANENT];
     }
 }

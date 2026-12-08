@@ -79,7 +79,7 @@ class Wp05142GdriveDispatchRetryTest extends TestCase
         $this->assertSame('3201010101017777', $student->nik);
         $this->assertSame('Siti Marwah', $student->mother_name);
         $this->assertSame(1, EmisUpdateTask::where('entity_id', $student->id)->count());
-        $this->assertTrue(Storage::disk('local')->exists('archives/student_document/'.$document->id.'.jpg'));
+        $this->assertTrue(Storage::disk('local')->exists(StudentDocument::archivePathForVersion((string) $document->id, 1, 'jpg')));
         Queue::assertNotPushed(UploadToGoogleDriveJob::class);
 
         // Percobaan 2 (retry): tidak mengulangi AI, langsung memulihkan dispatch GDrive
@@ -91,7 +91,7 @@ class Wp05142GdriveDispatchRetryTest extends TestCase
         $this->assertSame(1, $aiCalls, 'Retry setelah fase AI selesai tidak boleh memanggil Gemini AI ulang.');
         $this->assertSame(StudentDocument::STATUS_PENDING, $document->status);
         $this->assertSame(1, EmisUpdateTask::where('entity_id', $student->id)->count());
-        $this->assertTrue(Storage::disk('local')->exists('archives/student_document/'.$document->id.'.jpg'));
+        $this->assertTrue(Storage::disk('local')->exists(StudentDocument::archivePathForVersion((string) $document->id, 1, 'jpg')));
         $this->assertFalse(Storage::disk('local')->exists($tempPath));
         Queue::assertPushed(UploadToGoogleDriveJob::class, 1);
     }
@@ -206,7 +206,7 @@ class Wp05142GdriveDispatchRetryTest extends TestCase
         $this->assertSame(StudentDocument::STATUS_UPLOADED, $document->status);
         $this->assertSame('file-1', $document->gdrive_file_id);
         $this->assertSame(1, $document->upload_retries);
-        $this->assertTrue(Storage::disk('local')->exists('archives/student_document/'.$document->id.'.jpg'));
+        $this->assertTrue(Storage::disk('local')->exists(StudentDocument::archivePathForVersion((string) $document->id, 1, 'jpg')));
     }
 
     public function test_google_drive_upload_failure_still_supports_retry_and_succeeds_on_subsequent_attempt(): void

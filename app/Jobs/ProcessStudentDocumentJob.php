@@ -7,6 +7,7 @@ use App\Models\StudentDocument;
 use App\Services\EmisReconciliationService;
 use App\Services\FileCompressionService;
 use App\Services\GeminiVerificationService;
+use App\Support\SensitiveDataRedactor;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Contracts\Queue\ShouldQueue;
@@ -17,6 +18,7 @@ use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
 
 class ProcessStudentDocumentJob implements ShouldQueue
 {
@@ -26,23 +28,62 @@ class ProcessStudentDocumentJob implements ShouldQueue
 
     public int $timeout = 120; // 2 menit
 
+    /** Snapshot versi submission saat job di-dispatch. Null hanya untuk payload legacy. */
+    public ?int $uploadVersion = null;
+
+    private ?int $pendingDispatchVersion = null;
+
+    private ?string $pendingDispatchToken = null;
+
     public function __construct(
         public string $documentId,
         public string $filePath,
         public string $mimeType,
         public string $originalName,
-        public int $fileSize
+        public int $fileSize,
+        ?int $uploadVersion = null
     ) {
+        $this->uploadVersion = $uploadVersion;
         $this->onQueue('emis');
     }
 
     public function handle(GeminiVerificationService $gemini): void
     {
-        Log::info('[JOB] Memulai pemrosesan dokumen siswa', ['document_id' => $this->documentId]);
-
         $document = StudentDocument::findOrFail($this->documentId);
+        $snapshotVersion = $this->resolveSnapshotVersion($document);
+
+        if ($snapshotVersion === null) {
+            $this->discardStaleTemporaryFile();
+
+            Log::warning('[JOB] Job AI usang tanpa snapshot versi ditolak; submission aktif sudah versi lebih baru.', [
+                'document_id' => $this->documentId,
+                'current_version' => $document->currentUploadVersion(),
+            ]);
+
+            return;
+        }
+
+        $this->uploadVersion = $snapshotVersion;
+
+        Log::info('[JOB] Memulai pemrosesan dokumen siswa', [
+            'document_id' => $this->documentId,
+            'upload_version' => $this->uploadVersion,
+        ]);
+
         $student = Student::findOrFail($document->student_id);
         $fullPath = Storage::disk('local')->path($this->filePath);
+
+        if (! $this->isDocumentVersionCurrent($document)) {
+            $this->discardStaleTemporaryFile();
+
+            Log::warning('[JOB] Job AI usang (versi submission sudah berubah) dihentikan sebelum AI.', [
+                'document_id' => $this->documentId,
+                'snapshot_version' => $this->uploadVersion,
+                'current_version' => $document->currentUploadVersion(),
+            ]);
+
+            return;
+        }
 
         if ($this->hasCompletedAiProcessing($document)) {
             $dispatched = false;
@@ -66,10 +107,7 @@ class ProcessStudentDocumentJob implements ShouldQueue
 
         if (! file_exists($fullPath)) {
             Log::error('[JOB] File tidak ditemukan', ['path' => $fullPath]);
-            $document->update([
-                'status' => StudentDocument::STATUS_FAILED,
-                'ai_verification_result' => ['error' => 'File tidak ditemukan'],
-            ]);
+            $this->markAiFailureIfCurrent('File tidak ditemukan');
 
             return;
         }
@@ -90,7 +128,11 @@ class ProcessStudentDocumentJob implements ShouldQueue
                 default => 'jpg',
             };
         }
-        $archivePath = 'archives/student_document/'.$document->id.'.'.$extension;
+        $archivePath = StudentDocument::archivePathForVersion(
+            $document->id,
+            (int) $this->uploadVersion,
+            $extension
+        );
         Storage::disk('local')->put($archivePath, file_get_contents($fullPath));
 
         // 3. Verifikasi dengan Gemini AI (jangan hapus $fullPath sebelum AI berhasil agar retry job tetap berfungsi)
@@ -108,8 +150,18 @@ class ProcessStudentDocumentJob implements ShouldQueue
                 ->lockForUpdate()
                 ->firstOrFail();
 
+            if ($lockedDocument->currentUploadVersion() !== $this->uploadVersion) {
+                return [
+                    'stale' => true,
+                    'skipped' => true,
+                    'verified' => false,
+                    'fields_updated' => [],
+                ];
+            }
+
             if ($this->hasCompletedAiProcessing($lockedDocument)) {
                 return [
+                    'stale' => false,
                     'skipped' => true,
                     'verified' => (bool) $lockedDocument->is_verified_ai,
                     'fields_updated' => [],
@@ -171,14 +223,28 @@ class ProcessStudentDocumentJob implements ShouldQueue
                 'is_verified_ai' => $isVerified,
                 'ai_verification_result' => $aiResult,
                 'status' => StudentDocument::STATUS_AI_COMPLETED, // AI selesai; menunggu konfirmasi dispatch GDrive
+                'failure_stage' => null,
+                'failure_reason' => null,
             ]);
 
             return [
+                'stale' => false,
                 'skipped' => false,
                 'verified' => $isVerified,
                 'fields_updated' => array_keys($updates),
             ];
         });
+
+        if ($transactionResult['stale']) {
+            $this->discardStaleTemporaryFile();
+
+            Log::warning('[JOB] Commit AI ditolak karena versi submission berubah selama pemrosesan.', [
+                'document_id' => $this->documentId,
+                'snapshot_version' => $this->uploadVersion,
+            ]);
+
+            return;
+        }
 
         if (! $transactionResult['skipped']) {
             if ($transactionResult['verified']) {
@@ -220,27 +286,44 @@ class ProcessStudentDocumentJob implements ShouldQueue
             @unlink($tempPath);
         }
 
-        $safeMessage = preg_replace('/key=[^&\s]+/i', 'key=[REDACTED]', $exception->getMessage()) ?? 'Pemrosesan dokumen gagal.';
-        $safeMessage = mb_substr(trim($safeMessage), 0, 240);
+        $safeMessage = SensitiveDataRedactor::redactThrowable($exception, 240);
 
         Log::error('[JOB] Proses dokumen siswa gagal', [
             'document_id' => $this->documentId,
+            'upload_version' => $this->uploadVersion,
             'exception_class' => $exception::class,
             'exception' => $safeMessage,
         ]);
 
         $document = StudentDocument::find($this->documentId);
-        if ($document && ! $this->hasCompletedAiProcessing($document)) {
-            $document->update([
-                'status' => StudentDocument::STATUS_FAILED,
-                'ai_verification_result' => ['error' => $safeMessage],
-            ]);
+        if (! $document) {
+            return;
         }
+
+        if ($this->uploadVersion === null) {
+            // Payload legacy tanpa snapshot hanya boleh menyentuh versi 1.
+            if ($document->currentUploadVersion() > 1) {
+                return;
+            }
+
+            $this->uploadVersion = 1;
+        }
+
+        if (! $this->isDocumentVersionCurrent($document)) {
+            return;
+        }
+
+        $this->markAiFailureIfCurrent($safeMessage);
     }
 
     protected function dispatchUploadJob(string $documentId): void
     {
-        UploadToGoogleDriveJob::dispatch('student_document', $documentId);
+        UploadToGoogleDriveJob::dispatch(
+            'student_document',
+            $documentId,
+            $this->pendingDispatchVersion,
+            $this->pendingDispatchToken
+        );
     }
 
     private function dispatchGoogleDriveUploadIfNeeded(StudentDocument $document): bool
@@ -261,22 +344,125 @@ class ProcessStudentDocumentJob implements ShouldQueue
 
         try {
             $freshDocument = StudentDocument::find($document->id);
-            if (! $freshDocument || ! $this->needsGoogleDriveDispatch($freshDocument)) {
+            if (
+                ! $freshDocument
+                || ! $this->isDocumentVersionCurrent($freshDocument)
+                || ! $this->needsGoogleDriveDispatch($freshDocument)
+            ) {
                 return false;
             }
 
-            $this->dispatchUploadJob($freshDocument->id);
-
-            // Conditional update: jangan menimpa status jika worker sync/async sudah memindahkan ke uploading/uploaded
-            StudentDocument::query()
+            // Klaim kondisional + receipt sebelum dispatch: hanya satu pemanggil
+            // yang boleh mengirim job untuk versi ini. Token yang sama diverifikasi
+            // oleh UploadToGoogleDriveJob, sehingga job lama tidak dapat menulis
+            // hasil ke submission yang lebih baru.
+            $dispatchToken = (string) Str::uuid();
+            $claimed = StudentDocument::query()
                 ->whereKey($freshDocument->id)
                 ->where('status', StudentDocument::STATUS_AI_COMPLETED)
-                ->update(['status' => StudentDocument::STATUS_PENDING]);
+                ->where('upload_version', $this->uploadVersion)
+                ->whereNull('gdrive_file_id')
+                ->update([
+                    'status' => StudentDocument::STATUS_PENDING,
+                    'gdrive_dispatch_token' => $dispatchToken,
+                    'gdrive_dispatched_at' => now(),
+                ]);
+
+            if ($claimed === 0) {
+                return false;
+            }
+
+            $this->pendingDispatchVersion = $this->uploadVersion;
+            $this->pendingDispatchToken = $dispatchToken;
+
+            try {
+                $this->dispatchUploadJob($freshDocument->id);
+            } catch (\Throwable $e) {
+                StudentDocument::query()
+                    ->whereKey($freshDocument->id)
+                    ->where('status', StudentDocument::STATUS_PENDING)
+                    ->where('gdrive_dispatch_token', $dispatchToken)
+                    ->whereNull('gdrive_file_id')
+                    ->update([
+                        'status' => StudentDocument::STATUS_AI_COMPLETED,
+                        'gdrive_dispatch_token' => null,
+                        'gdrive_dispatched_at' => null,
+                    ]);
+
+                throw $e;
+            }
 
             return true;
         } finally {
             $lock->release();
         }
+    }
+
+    private function resolveSnapshotVersion(StudentDocument $document): ?int
+    {
+        if ($this->uploadVersion !== null) {
+            return $this->uploadVersion;
+        }
+
+        // Payload legacy (tanpa snapshot) hanya aman untuk versi 1.
+        return $document->currentUploadVersion() === 1 ? 1 : null;
+    }
+
+    private function isDocumentVersionCurrent(StudentDocument $document): bool
+    {
+        return $this->uploadVersion !== null
+            && $document->currentUploadVersion() === $this->uploadVersion;
+    }
+
+    private function discardStaleTemporaryFile(): void
+    {
+        $tempPath = Storage::disk('local')->path($this->filePath);
+        if (is_file($tempPath)) {
+            @unlink($tempPath);
+        }
+    }
+
+    /**
+     * Tandai kegagalan AI hanya jika versi submission masih sama dan dokumen
+     * masih berada di fase AI. Dipanggil di dalam transaksi + row lock agar
+     * tidak menimpa hasil re-upload atau kegagalan Drive yang lebih baru.
+     */
+    private function markAiFailureIfCurrent(string $error): void
+    {
+        $version = $this->uploadVersion;
+        if ($version === null) {
+            return;
+        }
+
+        DB::transaction(function () use ($version, $error): void {
+            $document = StudentDocument::query()
+                ->whereKey($this->documentId)
+                ->lockForUpdate()
+                ->first();
+
+            if (! $document || $document->currentUploadVersion() !== $version) {
+                return;
+            }
+
+            if ($this->hasCompletedAiProcessing($document)) {
+                return;
+            }
+
+            $isAiStage = $document->status === StudentDocument::STATUS_PROCESSING
+                || ($document->status === StudentDocument::STATUS_FAILED
+                    && in_array($document->failure_stage, [null, StudentDocument::FAILURE_STAGE_AI], true));
+
+            if (! $isAiStage) {
+                return;
+            }
+
+            $document->update([
+                'status' => StudentDocument::STATUS_FAILED,
+                'failure_stage' => StudentDocument::FAILURE_STAGE_AI,
+                'failure_reason' => StudentDocument::FAILURE_REASON_AI_FAILED,
+                'ai_verification_result' => ['error' => mb_substr($error, 0, 240)],
+            ]);
+        });
     }
 
     private function hasCompletedAiProcessing(StudentDocument $document): bool
