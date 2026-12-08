@@ -301,7 +301,7 @@ Assertion perilaku lama (fairness batch, cooldown, `busy`, `missing_archive`, `n
 | PR | #15, OPEN, non-draft, belum di-merge |
 | Review threads awal | 14 unresolved (qodo-code-review), 0 outdated |
 | CI baseline | run `47041363985`, 4/4 SUCCESS |
-| Final code HEAD | commit yang memuat perubahan §F.5 ini (lihat riwayat PR #15) |
+| Final code HEAD | `3f0c105eb76b2abd9838c157202ef658175dce88` |
 
 ### Temuan dan root cause yang diperbaiki
 
@@ -366,7 +366,7 @@ Ekspektasi lama yang berubah (bukan dilonggarkan): `c3_03` kini mengharapkan `re
 | `vendor/bin/pint --test app config database routes tests bootstrap/app.php` | **PASS** |
 | `php artisan schedule:list` | PASS — 4 jadwal, termasuk `documents:recover-stuck-gdrive` tiap 5 menit |
 | `npm run build` | PASS |
-| CI 4/4 | Diisi setelah push (run URL ditambahkan pada commit dokumentasi berikutnya) |
+| CI 4/4 | **PASS** — run [`48002916239`](https://github.com/adnrbaonks/Pintu-Madrasah/actions/runs/48002916239): Validate & format, Build frontend assets, Tests SQLite, Tests MySQL 8 + Redis |
 
 Skip pada SQLite adalah test yang memang self-skip karena Redis tidak tersedia dan satu benchmark opt-in; pada MySQL + Redis seluruh test Redis berjalan.
 
@@ -419,7 +419,7 @@ Status:
 
 1. ✅ PR #13 merged (squash `f834eb9`), CI 4/4 PASS.
 2. ✅ PR #14 rebase ke `main` lalu merged (squash `da31010`), CI 4/4 PASS.
-3. ✅ PR #15 memuat remediasi final C.1–C.13; CI final dicatat pada PR setelah push.
+3. ✅ PR #15 memuat remediasi final C.1–C.13 (head `3f0c105`); CI 4/4 PASS pada run `48002916239`.
 4. ⏸️ PR #15 **tidak di-merge** dan tidak diaktifkan auto-merge; menunggu persetujuan eksplisit pemilik repository.
 
 Tidak ada temuan HIGH/MEDIUM dari audit yang tersisa tanpa perbaikan atau dokumentasi. C.1–C.13 berstatus FIXED dengan regression test; risiko residual didokumentasikan pada §F.5 dan §G.
