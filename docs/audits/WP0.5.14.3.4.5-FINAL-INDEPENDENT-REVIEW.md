@@ -1,14 +1,14 @@
 # WP0.5.14.3.4.5 — FINAL INDEPENDENT REVIEW
 ## PINTU MADRASAH — PR #15 — Post-Remediation Verification
 
-Tanggal audit: 18 Desember 2026
+Tanggal audit: 18 Desember 2026 (rekonsiliasi dokumentasi: 18 Desember 2026)
 Mode: **REVIEW ONLY** (tidak ada kode produksi/migration/konfigurasi yang diubah; satu file test verifikasi baru dibuat sebagai artefak audit). Atas persetujuan eksplisit pemilik repository, laporan ini dan file test verifikasi di-commit ke branch PR #15 sebagai regression test permanen — tanpa perubahan kode aplikasi.
 
 ---
 
 ## 1. Executive Summary
 
-Audit independen terhadap remediasi WP0.5.14.3.4.4 pada head `a71a1d1f4f6769bb50aeb98bd3f049a50080bedd` menyimpulkan bahwa **kelima temuan (VI-01, RC-01, RC-02, SEC-01, CONC-01) VERIFIED FIXED**, dengan dua catatan risiko yang diterima secara eksplisit (batasan driver queue pada guard presence; counter pra-dispatch bersifat per-dokumen).
+Audit independen terhadap remediasi WP0.5.14.3.4.4 pada head `a71a1d1f4f6769bb50aeb98bd3f049a50080bedd` (HEAD kode yang diperiksa) menyimpulkan bahwa **kelima temuan (VI-01, RC-01, RC-02, SEC-01, CONC-01) VERIFIED FIXED**, dengan dua catatan risiko yang diterima secara eksplisit (batasan driver queue pada guard presence; counter pra-dispatch bersifat per-dokumen). Kedua artefak audit (laporan ini + `tests/Feature/Wp0514345AuditVerificationTest.php`) telah di-commit ke branch PR #15 dalam commit `d9ea0490999454c61502ccd271607df966c9a4fd`; CI pada head tersebut (run `50232605639`) 4/4 PASS.
 
 Bukti kunci yang membedakan audit ini dari verifikasi sebelumnya:
 
@@ -24,22 +24,23 @@ Bukti kunci yang membedakan audit ini dari verifikasi sebelumnya:
 
 | Item | Nilai |
 |---|---|
-| HEAD lokal = HEAD remote PR #15 | `a71a1d1f4f6769bb50aeb98bd3f049a50080bedd` (sesuai HEAD acuan; tidak ada commit baru setelahnya) |
+| HEAD audit (kode yang diperiksa) | `a71a1d1f4f6769bb50aeb98bd3f049a50080bedd` — sesuai HEAD acuan; tidak ada commit kode baru setelahnya selama audit |
+| HEAD PR #15 (pasca-commit artefak) | `d9ea0490999454c61502ccd271607df966c9a4fd` — commit `docs(audit): persist WP0.5.14.3.4.5 final review with verification regression tests` (tepat 2 file artefak, +634 baris, tanpa perubahan kode aplikasi) |
 | Branch | `fix/wp0-5-14-3-4-remediation` (sinkron dengan `origin`) |
 | Base | `main` |
 | PR state | OPEN, non-draft, `mergeable: MERGEABLE`, `mergeStateStatus: CLEAN` |
 | Review decision | `null` (menunggu approval; bukan penghalang CI) |
 | Review threads | 14 total, **0 unresolved**, 10 outdated |
-| CI terbaru | run `50223657343` (head `a71a1d1`) **4/4 PASS**; run `50222873989` (head `a1dcfe4`) 4/4 PASS |
-| Working tree | bersih kecuali `ANALISIS-APLIKASI.md`, `TASK-BESOK.md` (untracked, dipertahankan) dan artefak audit baru: `docs/audits/WP0.5.14.3.4.5-FINAL-INDEPENDENT-REVIEW.md` (laporan ini) + `tests/Feature/Wp0514345AuditVerificationTest.php` (belum di-commit) |
+| CI terbaru | run `50232605639` (head `d9ea049`) **4/4 PASS**; riwayat: run `50223657343` (head `a71a1d1`) 4/4 PASS, run `50222873989` (head `a1dcfe4`) 4/4 PASS |
+| Working tree | bersih; hanya `ANALISIS-APLIKASI.md` dan `TASK-BESOK.md` yang untracked (dipertahankan). Kedua artefak audit kini tracked sejak commit `d9ea049` |
 
-Preflight dilakukan langsung via `gh` dan `git`; tidak ada perubahan baru setelah HEAD acuan.
+Preflight dilakukan langsung via `gh` dan `git`; tidak ada perubahan kode baru setelah HEAD acuan.
 
 ---
 
 ## 3. Perubahan Sejak HEAD Acuan
 
-Tidak ada. HEAD acuan `a71a1d1` adalah HEAD terbaru PR. Delta audit dievaluasi terhadap commit remediasi `a1dcfe4` (12 file, +970/−87) dan commit dokumentasi `fcec932..a71a1d1`.
+Pada saat audit tidak ada: HEAD acuan `a71a1d1` adalah HEAD terbaru PR. Setelah audit, commit `d9ea049` menambahkan tepat dua artefak audit (laporan ini + file test verifikasi) atas persetujuan eksplisit pemilik repository — tanpa perubahan kode aplikasi. Delta audit sendiri dievaluasi terhadap commit remediasi `a1dcfe4` (12 file, +970/−87) dan commit dokumentasi `fcec932..a71a1d1`.
 
 ---
 
@@ -205,14 +206,18 @@ Dua reaper paralel tidak menggandakan counter: lock per-kandidat (`UploadToGoogl
 
 Catatan: 378 = 369 (suite .4.4) + 9 (verification baru). Enam test yang sebelumnya self-skip karena Redis tidak tersedia kini berjalan dan PASS karena Redis docker aktif saat audit. Skip tersisa 1 adalah benchmark opt-in. Baseline .4.4 (362/7 dan 368/1) tidak kontradiktif: perbedaan skip dijelaskan di atas; cakupan audit ini sesungguhnya lebih luas daripada baseline .4.4.
 
-File verifikasi semula berupa artefak audit yang belum di-commit; atas persetujuan eksplisit pemilik repository (langkah (a)), file ini dan laporan ini di-commit ke branch PR #15 sebagai regression test permanen. Test bersifat deterministik: tidak bergantung Redis/HTTP/layanan eksternal (hanya database + cache array bawaan test), mengikuti konvensi suite remediasi yang ada.
+File verifikasi semula berupa artefak audit yang belum di-commit; atas persetujuan eksplisit pemilik repository (langkah (a)), file ini dan laporan ini di-commit ke branch PR #15 dalam commit `d9ea0490999454c61502ccd271607df966c9a4fd` sebagai regression test permanen. Test bersifat deterministik: tidak bergantung Redis/HTTP/layanan eksternal (hanya database + cache array bawaan test), mengikuti konvensi suite remediasi yang ada.
 
 ---
 
 ## 11. GitHub CI Evidence
 
-- Head `a71a1d1`: run `50223657343` — Validate & format, Build frontend assets, Tests SQLite, Tests MySQL 8 + Redis — **4/4 PASS**, termasuk step konkurensi lintas-proses (PASS 3 run pada DB disposable).
-- Head `a1dcfe4` (kode remediasi): run `50222873989` — 4/4 PASS.
+- Head `d9ea049` (commit artefak audit — HEAD terbaru): run `50232605639` — **4/4 PASS**:
+  - Validate & format — pass 36s.
+  - Build frontend assets — pass 21s.
+  - Tests (SQLite) — pass 2m32s: **371 passed, 7 skipped, 3.165 assertions** (128,95 dtk). Ketujuh skip adalah test kondisional Redis yang self-skip karena job SQLite tidak menyediakan service Redis (konsisten dengan baseline lama).
+  - Tests (MySQL 8 + Redis) — pass 4m11s: **377 passed, 1 skipped, 3.269 assertions** (171,06 dtk). Step "Cross-process recovery concurrency (MySQL 8 + Redis)" **PASS 3 run** pada DB disposable `pintu_concurrency`: log job menunjukkan `"jobs_dispatched": 1` pada setiap run dan diakhiri `PASS: 3 run — dua scheduler paralel hanya menghasilkan satu dispatch pada setiap run.`
+- Riwayat: head `a71a1d1` run `50223657343` 4/4 PASS (termasuk step konkurensi 3 run PASS); head `a1dcfe4` run `50222873989` 4/4 PASS.
 - Tidak ada run yang gagal pada branch ini sejak baseline; `mergeStateStatus: CLEAN`.
 
 ---
@@ -252,12 +257,12 @@ Pemenuhan kriteria:
 - [x] VI-01 benar-benar fail closed, termasuk payload lama terserialized (roundtrip teruji).
 - [x] SEC-01 tanpa kebocoran log (regresi PASS; hanya klasifier yang membaca `getMessage()` tanpa mencatatnya).
 - [x] Pengujian kritis dijalankan pada HEAD audit: verification 9/9, SQLite 378/377, MySQL+Redis 378/377, konkurensi 3/3, Pint/schedule/build PASS.
-- [x] GitHub CI terbaru 4/4 PASS pada head yang sama (`50223657343`).
+- [x] GitHub CI terbaru 4/4 PASS pada head `d9ea049` (run `50232605639`): SQLite 371 passed/7 skipped, MySQL 8 + Redis 377 passed/1 skipped, Validate & format PASS, Build PASS, cross-process concurrency 3/3 PASS (`jobs_dispatched: 1` per run).
 - [x] Risiko residual dijelaskan transparan (§13); tidak ada klaim pengujian tanpa bukti.
 
 **Tindak lanjut yang disarankan (butuh persetujuan eksplisit pemilik):**
 
-1. ~~Commit `tests/Feature/Wp0514345AuditVerificationTest.php` + laporan ini sebagai regression test permanen.~~ **SELESAI** — di-commit ke branch PR #15 atas persetujuan eksplisit pemilik repository (langkah (a)); hanya kedua file ini yang diubah, tanpa perubahan kode aplikasi.
+1. ~~Commit `tests/Feature/Wp0514345AuditVerificationTest.php` + laporan ini sebagai regression test permanen.~~ **SELESAI** — di-commit ke branch PR #15 dalam commit `d9ea049` atas persetujuan eksplisit pemilik repository (langkah (a)); hanya kedua file ini yang diubah, tanpa perubahan kode aplikasi.
 2. Approval PR #15 oleh pemilik repository — satu-satunya penghalang merge saat ini (`reviewDecision: null`, threads 0 unresolved).
 
 PR #15 tetap OPEN; tidak ada merge/auto-merge/perubahan `main`/force push yang dilakukan selama audit ini.

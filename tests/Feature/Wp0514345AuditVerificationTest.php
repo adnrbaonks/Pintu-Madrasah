@@ -19,7 +19,8 @@ use Tests\TestCase;
 /**
  * WP0.5.14.3.4.5 — verifikasi independen temuan RC-01 dan RC-02 (plus
  * pembuktian roundtrip payload legacy VI-01). File ini dibuat sebagai artefak
- * audit dan BELUM di-commit; menunggu persetujuan pemilik repository.
+ * audit, lalu di-commit ke branch PR #15 (d9ea049) sebagai regression test
+ * permanen atas persetujuan eksplisit pemilik repository.
  *
  * Berbeda dengan suite remediasi, tes RC-01 di sini SENGAJA tidak memakai
  * Queue::fake() pada jalur dispatch awal: job harus benar-benar masuk ke
