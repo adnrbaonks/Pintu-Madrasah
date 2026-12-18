@@ -52,6 +52,11 @@ jobs:
     name: Tests (SQLite)
     runs-on: ubuntu-latest
     needs: quality
+    env:
+      # SQLite job tidak menyediakan Redis service. Lock Google Drive memakai
+      # store array (single-process) agar pengujian logika tidak bergantung pada
+      # layanan eksternal. Pengujian lock Redis sesungguhnya ada di job MySQL 8 + Redis.
+      GOOGLE_DRIVE_LOCK_STORE: array
     steps:
       - uses: actions/checkout@v4
 
@@ -111,6 +116,8 @@ jobs:
       REDIS_HOST: 127.0.0.1
       REDIS_PORT: 6379
       CACHE_STORE: array
+      # Distributed lock Google Drive wajib memakai Redis sungguhan pada job ini.
+      GOOGLE_DRIVE_LOCK_STORE: redis
       SESSION_DRIVER: array
       QUEUE_CONNECTION: sync
     steps:
@@ -142,6 +149,19 @@ jobs:
         env:
           QUEUE_CONNECTION: redis
         run: ./vendor/bin/phpunit tests/Feature/RedisQueueOutboxIntegrationTest.php
+
+      # CONC-01 (WP0.5.14.3.4.4): bukti distributed lock lintas proses nyata
+      # pada MySQL 8 + Redis sungguhan. Skrip menolak database non-khusus,
+      # sehingga dipakai database disposable `pintu_concurrency`.
+      - name: Cross-process recovery concurrency (MySQL 8 + Redis)
+        env:
+          DB_DATABASE: pintu_concurrency
+          QUEUE_CONNECTION: database
+        run: |
+          mysql -h 127.0.0.1 -uroot -proot -e "DROP DATABASE IF EXISTS pintu_concurrency; CREATE DATABASE pintu_concurrency CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
+          php artisan migrate --force --no-interaction
+          php tests/Concurrency/redis_recovery_concurrency.php
+          mysql -h 127.0.0.1 -uroot -proot -e "DROP DATABASE IF EXISTS pintu_concurrency;"
 
   build-assets:
     name: Build frontend assets

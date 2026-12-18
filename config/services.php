@@ -65,6 +65,8 @@ return [
         'recovery_max_attempts' => (int) env('GOOGLE_DRIVE_RECOVERY_MAX_ATTEMPTS', 5),
         'recovery_cooldown_seconds' => (int) env('GOOGLE_DRIVE_RECOVERY_COOLDOWN_SECONDS', 300),
         'recovery_max_cooldown_seconds' => (int) env('GOOGLE_DRIVE_RECOVERY_MAX_COOLDOWN_SECONDS', 3600),
+        'recovery_pending_reap_minutes' => (int) env('GOOGLE_DRIVE_RECOVERY_PENDING_REAP_MINUTES', 60),
+        'recovery_uploading_stale_minutes' => (int) env('GOOGLE_DRIVE_RECOVERY_UPLOADING_STALE_MINUTES', 15),
         'reconcile_max_attempts' => (int) env('GOOGLE_DRIVE_RECONCILE_MAX_ATTEMPTS', 3),
         'reconcile_initial_delay_ms' => (int) env('GOOGLE_DRIVE_RECONCILE_INITIAL_DELAY_MS', 500),
         'reconcile_max_total_seconds' => (int) env('GOOGLE_DRIVE_RECONCILE_MAX_TOTAL_SECONDS', 15),
