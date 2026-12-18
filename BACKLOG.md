@@ -116,3 +116,55 @@ Sepuluh butir roadmap §X (kewenangan field GTK, field yang boleh diajukan pegaw
 ## ⏸️ Ditahan
 - [ ] Perubahan UI premium menyeluruh (tunggu arahan desain)
 - [ ] WhatsApp Gateway (setelah PTSP/webhook matang)
+
+
+### WP0.6 — Hybrid Architecture Foundation (Prioritas arsitektur berikutnya)
+**Status:** Proposed / Menunggu audit implementasi aktual; belum menjadi izin untuk langsung mengubah kode.  
+**Tujuan:** Memastikan PINTU siap menjadi pusat master data dan integration hub bagi aplikasi satelit melalui kontrak API, webhook/event, antrean, serta mekanisme observability dan pemulihan yang konsisten.
+
+**Prinsip arsitektur:**
+- PINTU tetap menjadi pemilik *master data* yang telah ditetapkan; aplikasi satelit tetap menjadi pemilik data transaksi masing-masing.
+- Integrasi antarsistem menggunakan kontrak API dan event/webhook yang terdokumentasi; hindari akses langsung ke database aplikasi lain.
+- Pertahankan pola transactional outbox, idempotensi, retry yang terkendali, serta audit trail.
+- Integrasi harus *fail-safe*: kegagalan sistem satelit tidak boleh merusak transaksi inti PINTU atau menyebabkan kehilangan event.
+- SSO terpusat dan integrasi lintas aplikasi mengikuti keputusan arsitektur serta keputusan pemilik yang sudah/akan disahkan; agent tidak boleh menetapkan kebijakan yang masih menunggu konfirmasi.
+
+**Tahapan kerja wajib:**
+1. Audit repository pada branch `main` untuk memetakan API Gateway, Webhook Outbox, queue/worker, scheduler, integrasi Google Drive, mekanisme retry/recovery, logging, RBAC, dan audit trail yang sudah tersedia.
+2. Buat matriks kondisi aktual: tersedia dan teruji, tersedia tetapi belum lengkap, belum tersedia, serta risiko/ketergantungan.
+3. Hindari membuat ulang komponen yang sudah ada. Identifikasi gap berdasarkan bukti kode, route, migration, konfigurasi, dan test.
+4. Susun spesifikasi teknis dan acceptance criteria untuk gap yang ditemukan; minta persetujuan sebelum implementasi yang mengubah perilaku atau kontrak integrasi.
+5. Integrasikan hasil audit dan keputusan ke dokumentasi arsitektur serta backlog.
+
+### WP0.6.1 — Integration Monitoring & Recovery Center
+**Status:** Proposed / Prioritas fitur setelah audit WP0.6; belum masuk tahap implementasi.  
+**Tujuan:** Menyediakan pemantauan terpusat atas kesehatan integrasi PINTU dan aplikasi satelit, serta sarana pemulihan operasional yang aman dan dapat diaudit.
+
+**Ruang lingkup kandidat (ditetapkan final setelah audit):**
+- **Integration Health:** status konektivitas/health check PINTU, PTSP, SIPSMAD, E-Surat, Google Drive, dan layanan terintegrasi lain yang benar-benar telah dikonfigurasi.
+- **Webhook/Event Monitoring:** status event terkirim, tertunda, gagal, retry, waktu proses, endpoint tujuan, serta riwayat delivery.
+- **Queue & Outbox Monitoring:** jumlah job/event pending, diproses, selesai, gagal, umur antrean tertua, percobaan, dan ringkasan backlog.
+- **Recovery Center:** detail error yang telah disanitasi, riwayat percobaan, identitas event/job, tautan ke sumber transaksi bila aman, dan aksi retry terkontrol untuk item yang memenuhi syarat.
+- **Audit & Access Control:** seluruh tindakan operator (terutama retry/replay) wajib memakai permission khusus dan tercatat dalam audit log.
+
+**Batasan keselamatan:**
+- Tidak menyediakan *mass retry/replay* tanpa batas, tanpa konfirmasi, atau tanpa pembatasan batch.
+- Retry harus menghormati idempotency key, status terminal/permanen, backoff, batas percobaan, dan mekanisme lock/fencing yang sudah ada.
+- Jangan menampilkan secret, token, kredensial, payload sensitif, atau PII secara berlebihan; gunakan redaksi dan prinsip least privilege.
+- Health check tidak boleh mengubah data atau memicu transaksi pada sistem tujuan.
+- Jangan mengklaim aplikasi satelit sehat hanya karena URL dapat dijangkau; definisikan health check sesuai kontrak tiap integrasi.
+
+**Acceptance criteria awal:**
+1. Status dan metrik hanya bersumber dari komponen/telemetri yang benar-benar tersedia; data yang belum diinstrumentasi ditandai belum tersedia, bukan diasumsikan sehat.
+2. Operator dapat menelusuri event/job dari status hingga riwayat percobaan dan alasan kegagalan tanpa membuka secret atau data yang tidak berwenang.
+3. Retry individual/batch terbatas hanya tersedia bagi role dengan permission eksplisit, dengan validasi eligibility, batas batch, konfirmasi, dan audit log.
+4. Retry tidak menggandakan efek transaksi; idempotensi dan proteksi konkurensi yang ada tetap berlaku.
+5. Kegagalan monitoring atau dashboard tidak menghambat pemrosesan transaksi utama dan worker.
+6. Test mencakup status pending/sukses/gagal, retry yang eligible dan tidak eligible, otorisasi, redaksi data, audit trail, serta konkurensi/idempotensi.
+
+**Catatan untuk coding agent:**
+- Mulai dari audit dan laporan gap, bukan langsung membuat dashboard atau migration.
+- Periksa implementasi API Gateway, Webhook Outbox v2, queue, scheduler, serta hardening Google Drive WP0.5.14.3.x dan WP0.5.14.3.4; reuse mekanisme yang sudah ada.
+- Jangan menambahkan tabel/migration sebelum kebutuhan penyimpanan metrik dan retensi dibuktikan.
+- Pisahkan observability dari kontrol operasional: monitoring bersifat read-only; aksi recovery berada di permission dan service layer tersendiri.
+- Jangan mengubah kontrak API/webhook, kebijakan retensi, SSO, atau kewenangan aplikasi satelit tanpa keputusan pemilik.
