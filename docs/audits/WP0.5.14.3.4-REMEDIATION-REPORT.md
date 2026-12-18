@@ -433,14 +433,14 @@ Disesuaikan (semantik diperbarui, cakupan dipertahankan): `test_c1_06` (dispatch
 | `vendor/bin/pint --test app config database routes tests bootstrap/app.php` | **PASS** |
 | `php artisan schedule:list` | **PASS** — 4 jadwal termasuk recovery tiap 5 menit |
 | `npm run build` | **PASS** |
-| CI 4/4 + concurrency step | CI_RESULT |
+| CI 4/4 + concurrency step | **PASS** — run [`50222873989`](https://github.com/adnrbaonks/Pintu-Madrasah/actions/runs/50222873989) pada head `a1dcfe4`: Validate & format (35s), Build frontend assets (14s), Tests SQLite (2m39s), Tests MySQL 8 + Redis (4m18s). Step baru "Cross-process recovery concurrency (MySQL 8 + Redis)" berjalan pada database disposable `pintu_concurrency` dan menghasilkan `PASS: 3 run — dua scheduler paralel hanya menghasilkan satu dispatch pada setiap run.` (setiap run: satu worker `dispatched=1`, worker lain `busy=1`, `jobs_dispatched=1`). |
 
 ### Catatan flakiness (transparansi)
 
 Dua test timing-sensitive pernah gagal dengan signature yang sama (`expected 1, got 0`) HANYA ketika tiga proses pengujian berlomba merebut CPU secara bersamaan (full suite MySQL+Redis + full suite SQLite testdox + skrip konkurensi berjalan paralel di mesin yang sama): `Wp051431GdriveLookupHardeningTest::test_14_and_15_...` dan `Wp05143GdriveConcurrencyRecoveryTest::test_lock_contention_does_not_exhaust_retry_budget_or_mark_document_failed`. Bukti:
 
 1. Kedua test LULUS pada seluruh run bersih: full suite SQLite solo (362 passed), full suite MySQL 8 + Redis (368 passed), dan run terisolasi masing-masing dengan Redis aktif (11 dan 12 assertions).
-2. Kegagalan hanya teramati di bawah beban 3-proses; loop tunggu lock `block(5)` bersifat timing-sensitive terhadap starvisi CPU.
+2. Kegagalan hanya teramati di bawah beban 3-proses; loop tunggu lock `block(5)` bersifat timing-sensitive terhadap starvasi CPU.
 3. Flake ini pre-existing: signature kegagalan yang sama juga muncul pada run audit WP0.5.14.3.4.3 (sebelum kode remediasi ini ada).
 4. Gate VI-01 diverifikasi tidak mengubah jalur kedua test tersebut (dokumen uji v1 tanpa receipt → `isLegacyPayloadAllowed()` true → perilaku identik dengan pra-remediasi).
 

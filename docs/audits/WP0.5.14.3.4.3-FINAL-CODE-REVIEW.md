@@ -240,8 +240,8 @@ Verifikasi lokal pasca-remediasi:
 | Full suite MySQL 8 + Redis (`GOOGLE_DRIVE_LOCK_STORE=redis`) | **PASS** — 369 tests, 368 passed, 1 skipped, 3.230 assertions |
 | `pint --test` (full scope) | **PASS** |
 | `schedule:list` / `npm run build` | **PASS** |
-| CI GitHub (head remediasi) | CI_ADDENDUM |
+| CI GitHub (head remediasi) | **PASS 4/4** — run [`50222873989`](https://github.com/adnrbaonks/Pintu-Madrasah/actions/runs/50222873989) pada head `a1dcfe4`: Validate & format, Build frontend assets, Tests SQLite, Tests MySQL 8 + Redis (termasuk step "Cross-process recovery concurrency": `PASS: 3 run`) |
 
 Catatan flakiness: dua test timing-sensitive (`Wp051431::test_14_and_15_...`, `Wp05143::test_lock_contention_...`) pernah gagal hanya ketika tiga proses pengujian berlomba CPU di mesin yang sama; keduanya lulus di seluruh run bersih (SQLite solo, MySQL+Redis, run terisolasi) dan flake-nya pre-existing (signature sama muncul pada run audit pra-remediasi). Detail di §F.7 laporan remediasi. Test tidak diubah/dinonaktifkan.
 
-Rekomendasi §L (NOT READY) dinyatakan oleh auditor independen pada head `fcec932` dan tetap berlaku untuk head tersebut; status merge readiness head remediasi dievaluasi pada laporan WP0.5.14.3.4.5 berikutnya setelah CI hijau pada head baru.
+Rekomendasi §L (NOT READY) dinyatakan oleh auditor independen pada head `fcec932` dan tetap berlaku untuk head tersebut. Kelima temuan telah diremediasi pada head `a1dcfe4` dengan CI 4/4 PASS (run `50222873989`, termasuk step konkurensi lintas-proses pada MySQL 8 + Redis); evaluasi merge readiness head ini merupakan pekerjaan laporan WP berikutnya.
