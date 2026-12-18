@@ -1,7 +1,7 @@
-# Backlog Pintu Madrasah — per 30 Nov 2026
+# Backlog Pintu Madrasah — per 18 Des 2026 (rekonsiliasi dengan `PINTU-ROADMAP.md` v1.0 & `IMPLEMENTATION-PLAN.md`)
 
 ## ✅ Selesai (Sprint 5 + WP0.5–WP17 + WP0.5.10–WP0.5.14.3.4 Final Technical Audit & Corrective Patches)
-- **WP0.5.14.3.4 — Google Drive Re-upload Integrity & Recovery Concurrency Hardening (`docs/audits/WP0.5.14.3.4-REMEDIATION-REPORT.md`, `Wp051434GdriveRemediationTest`):** Re-upload kini menaikkan `upload_version` dan memakai idempotency key berversi (`:v{n}`) sehingga file Drive versi lama tidak lagi dianggap sebagai hasil upload baru; pointer versi lama disimpan (`previous_gdrive_file_id`/`previous_gdrive_view_url`/`superseded_at`) tanpa menghapus file Drive. Kegagalan upload diklasifikasikan (`failure_stage`/`failure_reason`) dan hanya `drive`+`drive_transient` yang dipulihkan otomatis; kegagalan permanen/validasi/AI/arsip hilang tampil sebagai `needs_operator`. Scheduler recovery melakukan klaim kondisional (CAS) sebelum dispatch, mengembalikan klaim bila dispatch gagal, dan memiliki reaper `pending` basi. Counter `recovery_attempts` dipisahkan dari `upload_retries`. Log exception diredaksi. Migration aditif `2026_12_03_000001_*` (tanpa hapus data, rollback aman).
+- **WP0.5.14.3.4 — Google Drive Re-upload Integrity & Recovery Concurrency Hardening (MERGED 18 Des 2026, squash `028e14bbf268b00023f842e6411a0d5a4261e8bb`, PR #15; `docs/audits/WP0.5.14.3.4-REMEDIATION-REPORT.md` §F.5–F.7, `docs/audits/WP0.5.14.3.4.3-FINAL-CODE-REVIEW.md`, `docs/audits/WP0.5.14.3.4.5-FINAL-INDEPENDENT-REVIEW.md`, `Wp051434GdriveRemediationTest`, `Wp0514345AuditVerificationTest`):** Re-upload kini menaikkan `upload_version` dan memakai idempotency key berversi (`:v{n}`) sehingga file Drive versi lama tidak lagi dianggap sebagai hasil upload baru; pointer versi lama disimpan (`previous_gdrive_file_id`/`previous_gdrive_view_url`/`superseded_at`) tanpa menghapus file Drive. Arsip lokal version-scoped (`archives/student_document/{id}/v{n}.{ext}`) tanpa fallback lintas versi. Job AI & job Drive membawa snapshot versi + dispatch token (`gdrive_dispatch_token`/`gdrive_dispatched_at`, migrasi aditif `2026_12_08_000001_*`) dan fail closed untuk payload legacy tanpa identitas. Kegagalan upload diklasifikasikan (`failure_stage`/`failure_reason`) dan hanya `drive`+`drive_transient` yang dipulihkan otomatis; kegagalan permanen/validasi/AI/arsip hilang tampil sebagai `needs_operator`. Scheduler recovery melakukan klaim kondisional (CAS) sebelum dispatch, mengembalikan klaim bila dispatch gagal, reaper `pending` berbasis receipt dengan floor cutoff turunan queue + queue-presence guard (driver database), dan counter terpisah `recovery_attempts` (dispatch diklaim) vs `pre_dispatch_failures` (migrasi aditif `2026_12_17_000001_*`). Retry manual dirutekan per tahap kegagalan. Redaksi log terpusat (`SensitiveDataRedactor`). Bukti konkurensi lintas-proses nyata (2 proses artisan, MySQL 8 + Redis) dijalankan di CI (`tests/Concurrency/redis_recovery_concurrency.php`, step "Cross-process recovery concurrency"). Audit independen .4.3 menemukan 5 temuan (VI-01 HIGH, RC-01/SEC-01 MEDIUM, RC-02/CONC-01 LOW) → seluruhnya diremediasi di .4.4 → review independen .4.5 memutuskan READY FOR FINAL APPROVAL → gate pre-merge lulus → di-merge atas persetujuan eksplisit pemilik repository. CI 4/4 PASS pada head PR dan pada `main` pasca-merge (run `50237042460`). **Catatan deploy:** migrasi aditif `2026_12_03_000001_*`, `2026_12_08_000001_*`, dan `2026_12_17_000001_*` **belum dijalankan di produksi** — wajib melalui pipeline deploy normal (`php artisan migrate`) pada rilis berikutnya.
 - **WP0.5.14.3.3 — Recovery Scheduler & Lookup Pagination Hardening (`docs/audits/WP0.5.14.3.3-GDRIVE-RECOVERY-PAGINATION-HARDENING.md`, `Wp051433GdriveRecoveryPaginationTest`):** `documents:recover-stuck-gdrive` kini memakai cursor berputar `(updated_at, id)`, batas percobaan `GOOGLE_DRIVE_RECOVERY_MAX_ATTEMPTS` (default 5), cooldown eksponensial `GOOGLE_DRIVE_RECOVERY_COOLDOWN_SECONDS`/`GOOGLE_DRIVE_RECOVERY_MAX_COOLDOWN_SECONDS`, probe upload lock, update kondisional, serta ringkasan observability (`found`, `dispatched`, `skipped`, `busy`, `cooldown`, `missing_archive`, `failed`, `needs_operator`, `exhausted`, `reasons`, `cursor_wrapped`) sehingga dokumen gagal berulang tidak lagi menahan batch dan dokumen exhausted dapat diidentifikasi operator; `GoogleDriveService::lookupFileByIdempotencyKey()` kini membaca seluruh halaman `nextPageToken` dengan batas `GOOGLE_DRIVE_LOOKUP_PAGE_SIZE` (100) dan `GOOGLE_DRIVE_LOOKUP_MAX_PAGES` (20) serta total budget `GOOGLE_DRIVE_LOOKUP_MAX_TOTAL_SECONDS` (60 detik), sehingga `NOT_FOUND` hanya setelah semua halaman diperiksa, sementara token tidak valid/berulang (`pagination_token_invalid`), batas halaman (`pagination_limit_exceeded`), deadline lookup/rekonsiliasi (`lookup_deadline_exceeded`), error API, dan metadata tidak lengkap/berbeda selalu `LOOKUP_ERROR` tanpa upload baru; re-upload submission baru mereset `upload_retries` ke `0`, ID dokumen exhausted tetap tersedia lintas run, tidak ada migrasi baru, dan kontrak publik tetap dipertahankan
 - **WP0.5.14.3.2.2 — Lock TTL / Job Timeout Alignment (`docs/audits/WP0.5.14-FINAL-TECHNICAL-AUDIT.md`, `Wp051432GdriveIntegrityTimeoutTest`):** `UploadToGoogleDriveJob::resolveLockTtl()` kini menegakkan `max(configured_ttl, http_timeout + reconcile_max_total_seconds + 60, job_timeout + 30)` sehingga Redis distributed lock selalu lebih panjang daripada `UploadToGoogleDriveJob::$timeout` (default `210`s) dengan margin `30`s, tetap menghormati `GOOGLE_DRIVE_LOCK_TTL` yang lebih besar, dan tidak pernah lebih pendek dari kebutuhan HTTP upload + rekonsiliasi; fencing token, ownership validation, conditional commit, serta heartbeat lease tetap dipertahankan, dengan batasan terdokumentasi bahwa heartbeat tidak berjalan selama HTTP request blocking
 - **WP0.5.14.3.2.1 — Missing Metadata Integrity Hardening (`docs/audits/WP0.5.14-FINAL-TECHNICAL-AUDIT.md`, `Wp051432GdriveIntegrityTimeoutTest`):** `GoogleDriveService::classifyMetadataIntegrity()` mewajibkan `pintu_doc_type` dan `pintu_doc_id` selalu tersedia dan tidak kosong pada kandidat dengan `pintu_idempotency_key` yang cocok, sehingga metadata identitas hilang/kosong menghasilkan `LOOKUP_ERROR` (`reason: metadata_incomplete`, `transient: false`) dan metadata berbeda menghasilkan `LOOKUP_ERROR` (`reason: metadata_conflict`) — tidak pernah `FOUND`/`NOT_FOUND` dan tidak pernah memicu upload baru (`0` HTTP POST); file legacy tanpa metadata identitas lengkap tidak dianggap valid otomatis dan memerlukan rekonsiliasi terpisah
@@ -20,16 +20,45 @@
 - BK, PPDB publik, ekspor RDM (CSV), backup otomatis + rotasi `APP_KEY` idempoten, folder Drive
 - QR verifikasi publik (`/verify/{token}`)
 
+## 🗺️ Kecocokan dengan Roadmap (`PINTU-ROADMAP.md` v1.0, 19 Nov 2026)
+
+Roadmap mendokumentasikan gelombang produk (Gelombang 1–3) dan modul target. Seri WP0.5–WP0.5.14.3.4 pada backlog ini adalah seri eksekusi operasional (bukti: riwayat merge PR #1–#15), sedangkan `IMPLEMENTATION-PLAN.md` memakai penomoran WP0–WP9 untuk gelombang yang sama. Penomoran WP0.11/WP0.12/WP0.13 adalah modul produk yang hanya direncanakan di backlog ini (ruang lingkup WP0.12 diformalkan di PR #7). Acuan gelombang roadmap adalah `PINTU-ROADMAP.md` + `IMPLEMENTATION-PLAN.md`; backlog ini adalah pelacak operasional.
+
+### Gelombang 1 — fondasi dan integrasi inti (roadmap §32)
+Status: **selesai berdasarkan bukti yang tersedia.**
+- Verifikasi ulang temuan audit + perbaikan kritis/keamanan → WP0.5.14 Final Technical Audit (PR #8: 2 CRITICAL, 10 HIGH, 4 MEDIUM ditutup).
+- MySQL 8 + Redis stabil → matriks CI "Tests (MySQL 8 + Redis)" hijau di `main` (run `50237042460`).
+- RBAC terpadu → Spatie 7 role/56 permission (lihat entri Selesai di atas).
+- Master data + aturan data owner → WP0.5.10 (Data Ownership SSOT) + WP0.5.11–WP0.5.13.2 (EMIS GTK).
+- API v1, standar response/idempotency, hash API key (SHA-256 `pm_live_`, tanpa fallback plaintext) → entri API Gateway v1.
+- Endpoint EMIS diamankan → token ber-scope, `EnsureEmisAbility`, mode lifecycle produksi.
+- Layanan mandiri GTK + workflow Kaur TU → Kepala Madrasah → controller `StaffSelf`/`StaffChangeRequest`/`StaffVerification`/`StaffApproval`.
+- Event staff + webhook andal → entri Transactional Outbox v2.
+- Dokumentasi OpenAPI → l5-swagger + step CI "Validate OpenAPI generation".
+- Struktur organisasi/unit kerja → `OrganizationController` tersedia; kelengkapan per sub-modul (masa berlaku, riwayat pergantian pejabat) belum diaudit — perlu verifikasi sebelum ditandai selesai penuh.
+
+### Gelombang 2 — administrasi paperless (roadmap §33)
+Status: **modul tersedia di repository; backlog belum melacak kelengkapan per sub-modul.**
+Bukti (controller/route): Archive + ArchiveCategory (arsip kelembagaan/GTK/siswa/program), Program + Pkkm (program kerja & PKKM), Meeting + Announcement + Calendar (rapat/notulen/pengumuman/kalender), Statistik + Print + FormCetak (pelaporan & cetak), Leger (leger: index/export/grade/formula).
+Catatan: kriteria selesai roadmap (pengingat dokumen/tenggat, riwayat akses, retensi) belum diaudit — diperlukan audit kelengkapan Gelombang 2 sebelum dinyatakan tuntas.
+
+### Gelombang 3 — ekosistem terpadu (roadmap §34)
+Status: **belum dikerjakan/ditahan.** Integrasi PTSP, SIPSMAD, E-Surat, RDM, E-Learning, Sarpras, dan SSO belum masuk backlog. Item kerabat: "WhatsApp Gateway (setelah PTSP/webhook matang)" (Ditahan) dan "Agregasi SIMPEG otomatis untuk TPG" (Tier rendah).
+
+### Keputusan yang masih memerlukan konfirmasi pemilik (roadmap §X)
+Sepuluh butir roadmap §X (kewenangan field GTK, field yang boleh diajukan pegawai, delegasi persetujuan, struktur jabatan/approver resmi, command tulis aplikasi satelit, field PII yang boleh dibaca, retensi arsip/log, kebijakan SSO, dukungan API resmi RDM/EMIS/E-Learning, RPO/RTO) belum tercatat di backlog ini dan tidak boleh diputuskan diam-diam oleh agent — menunggu konfirmasi pemilik.
+
 ## 🔴 Tier menengah (belum dikerjakan)
-- [ ] QR biodata — DONE (8e87678), sisa: tempel QR di kartu ujian
+- [x] QR biodata (8e87678)
+- [ ] Tempel QR di kartu ujian (sisa QR biodata)
 - [ ] Bulk print biodata 1 bundel/kelas
 - [ ] Paket ujian: label bangku, daftar hadir pengawas, berita acara
-- [ ] Simpan persisten denah tempat duduk + cetak resmi
+- [ ] Simpan persisten denah tempat duduk + cetak resmi — halaman `SeatLayout.tsx` sudah ada; verifikasi persistensi penyimpanan + cetak resmi
 - [ ] Cetak lembar disposisi surat
 - [ ] Throttle kuota Gemini + tombol manual override
 - [x] Edit terkontrol data GTK & Siswa — DONE (PINTU sebagai SSOT produksi + Layanan Mandiri GTK + Persetujuan 2 Tingkat + Rekonsiliasi & Antrean Pembaruan Outbound EMIS)
 - [ ] SKL + transkrip massal kelas 9
-- [ ] Cetak leger wali kelas (PDF)
+- [ ] Cetak leger wali kelas (PDF) — modul leger sudah tersedia (`LegerController`: index/export/grade/formula); verifikasi cakupan format cetak PDF wali kelas
 
 ## 🟡 Tier rendah (belum dikerjakan)
 - [ ] Yatim/piatu + ekonomi ortu di demografi
