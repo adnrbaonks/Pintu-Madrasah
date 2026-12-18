@@ -23,8 +23,10 @@ use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Storage;
+use Mockery;
 use Psr\Http\Message\RequestInterface;
 use RuntimeException;
 use Spatie\Permission\Models\Permission;
@@ -401,7 +403,11 @@ class Wp051434GdriveRemediationTest extends TestCase
 
     public function test_c1_06_job_uses_persisted_version_and_version_metadata(): void
     {
-        $document = $this->createDocument(['upload_version' => 2]);
+        $document = $this->createDocument([
+            'upload_version' => 2,
+            'gdrive_dispatch_token' => 'receipt-v2',
+            'gdrive_dispatched_at' => now(),
+        ]);
         $path = $this->archiveScoped($document, 2, 'pdf');
         $v2Key = app(GoogleDriveService::class)->buildIdempotencyKey(self::DOC_TYPE, $document->id, 2);
 
@@ -411,7 +417,7 @@ class Wp051434GdriveRemediationTest extends TestCase
             $this->createdFile('file-v2'),
         ], $history);
 
-        (new UploadToGoogleDriveJob(self::DOC_TYPE, (string) $document->id))->handle($drive);
+        (new UploadToGoogleDriveJob(self::DOC_TYPE, (string) $document->id, 2, 'receipt-v2'))->handle($drive);
 
         $document->refresh();
 
@@ -421,6 +427,259 @@ class Wp051434GdriveRemediationTest extends TestCase
         $this->assertStringContainsString('pintu_doc_version', $this->requestBody($history, 1));
         $this->assertSame(1, $this->countPosts($history));
         $this->assertFileExists($path);
+    }
+
+    // ── Fail-closed legacy payload (WP0.5.14.3.4.4 / VI-01) ─────────────
+
+    public function test_vi01_legacy_payload_without_identity_is_fail_closed_on_newer_version(): void
+    {
+        $document = $this->createDocument([
+            'upload_version' => 2,
+            'status' => StudentDocument::STATUS_PROCESSING,
+        ]);
+        $this->archiveScoped($document, 2, 'pdf');
+
+        $drive = $this->recordingDrive();
+
+        (new UploadToGoogleDriveJob(self::DOC_TYPE, (string) $document->id))->handle($drive);
+
+        $document->refresh();
+
+        $this->assertCount(0, $drive->uploads, 'Payload legacy tanpa snapshot tidak boleh mengunggah submission baru.');
+        $this->assertSame(StudentDocument::STATUS_PROCESSING, $document->status);
+        $this->assertSame(0, (int) $document->upload_retries);
+        $this->assertNull($document->gdrive_file_id);
+        $this->assertNull($document->failure_stage);
+    }
+
+    public function test_vi01_legacy_failed_callback_cannot_mark_newer_version_failed(): void
+    {
+        $document = $this->createDocument([
+            'upload_version' => 2,
+            'status' => StudentDocument::STATUS_PROCESSING,
+        ]);
+
+        (new UploadToGoogleDriveJob(self::DOC_TYPE, (string) $document->id))
+            ->failed(new RuntimeException('legacy worker failed'));
+
+        $document->refresh();
+
+        $this->assertSame(StudentDocument::STATUS_PROCESSING, $document->status);
+        $this->assertNull($document->failure_stage);
+        $this->assertNull($document->failure_reason);
+    }
+
+    public function test_vi01_legacy_payload_is_rejected_when_receipt_already_rotated(): void
+    {
+        $document = $this->createDocument([
+            'status' => StudentDocument::STATUS_PENDING,
+            'gdrive_dispatch_token' => 'recovery-token',
+            'gdrive_dispatched_at' => now(),
+        ]);
+        $this->archiveScoped($document, 1, 'pdf');
+
+        $drive = $this->recordingDrive();
+
+        (new UploadToGoogleDriveJob(self::DOC_TYPE, (string) $document->id))->handle($drive);
+
+        $document->refresh();
+
+        $this->assertCount(0, $drive->uploads);
+        $this->assertSame(StudentDocument::STATUS_PENDING, $document->status);
+        $this->assertSame('recovery-token', $document->gdrive_dispatch_token);
+    }
+
+    public function test_vi01_legacy_payload_still_processes_untouched_v1_document(): void
+    {
+        $document = $this->createDocument(['status' => StudentDocument::STATUS_PENDING]);
+        $this->archive($document);
+
+        $drive = $this->recordingDrive();
+
+        (new UploadToGoogleDriveJob(self::DOC_TYPE, (string) $document->id))->handle($drive);
+
+        $document->refresh();
+
+        $this->assertCount(1, $drive->uploads, 'Kompatibilitas v1 tanpa receipt tetap berjalan.');
+        $this->assertSame(StudentDocument::STATUS_UPLOADED, $document->status);
+    }
+
+    public function test_vi01_version_only_payload_without_token_is_fail_closed(): void
+    {
+        $document = $this->createDocument([
+            'status' => StudentDocument::STATUS_PENDING,
+            'gdrive_dispatch_token' => 'current-token',
+            'gdrive_dispatched_at' => now(),
+        ]);
+        $this->archiveScoped($document, 1, 'pdf');
+
+        $drive = $this->recordingDrive();
+
+        (new UploadToGoogleDriveJob(self::DOC_TYPE, (string) $document->id, 1))->handle($drive);
+
+        $document->refresh();
+
+        $this->assertCount(0, $drive->uploads);
+        $this->assertSame(StudentDocument::STATUS_PENDING, $document->status);
+        $this->assertSame('current-token', $document->gdrive_dispatch_token);
+    }
+
+    // ── Redaksi log Drive (WP0.5.14.3.4.4 / SEC-01) ─────────────────────
+
+    private function serviceWithInjectedDrive(\Google_Service_Drive $driveApi): GoogleDriveService
+    {
+        $service = new class extends GoogleDriveService
+        {
+            public function __construct() {}
+
+            public function injectDrive(\Google_Service_Drive $driveApi): void
+            {
+                $this->folderId = 'folder-1';
+                $this->service = $driveApi;
+            }
+        };
+
+        $service->injectDrive($driveApi);
+
+        return $service;
+    }
+
+    public function test_sec01_upload_file_exception_logs_are_redacted(): void
+    {
+        $files = Mockery::mock(\Google_Service_Drive_Files::class);
+        $files->shouldReceive('create')->andThrow(
+            new GoogleServiceException(
+                'upload rejected Bearer ya29.SECRET-TOKEN-XYZ for https://www.googleapis.com/upload?key=AIzaSySECRET-KEY-123',
+                400
+            )
+        );
+
+        $driveApi = Mockery::mock(\Google_Service_Drive::class);
+        $driveApi->files = $files;
+
+        $service = $this->serviceWithInjectedDrive($driveApi);
+
+        Log::spy();
+
+        $this->assertNull($service->uploadFile($this->uploadPath(), 'application/pdf', 'kk.pdf'));
+
+        Log::shouldHaveReceived('error')->withArgs(function (string $message, array $context): bool {
+            $encoded = json_encode($context);
+
+            return $message === '[GDRIVE] Error uploading file'
+                && str_contains($encoded, '[REDACTED]')
+                && ! str_contains($encoded, 'ya29.SECRET-TOKEN-XYZ')
+                && ! str_contains($encoded, 'AIzaSySECRET-KEY-123');
+        });
+    }
+
+    public function test_sec01_find_or_create_folder_exception_logs_are_redacted(): void
+    {
+        $files = Mockery::mock(\Google_Service_Drive_Files::class);
+        $files->shouldReceive('listFiles')->andThrow(
+            new GoogleServiceException(
+                'list failed with refresh_token=SECRET-REFRESH-456 and Authorization: Bearer ya29.SECRET-TOKEN-ABC',
+                401
+            )
+        );
+
+        $driveApi = Mockery::mock(\Google_Service_Drive::class);
+        $driveApi->files = $files;
+
+        $service = $this->serviceWithInjectedDrive($driveApi);
+
+        Log::spy();
+
+        $method = new \ReflectionMethod(GoogleDriveService::class, 'findOrCreateFolder');
+        $result = $method->invoke($service, 'SISWA', 'parent-1');
+
+        $this->assertNull($result);
+
+        Log::shouldHaveReceived('warning')->withArgs(function (string $message, array $context): bool {
+            $encoded = json_encode($context);
+
+            return $message === '[GDRIVE] Gagal siapkan folder'
+                && str_contains($encoded, '[REDACTED]')
+                && ! str_contains($encoded, 'SECRET-REFRESH-456')
+                && ! str_contains($encoded, 'ya29.SECRET-TOKEN-ABC');
+        });
+    }
+
+    // ── Queue-presence guard (WP0.5.14.3.4.4 / RC-01) ───────────────────
+
+    private function insertQueuedUploadJob(string $documentId): void
+    {
+        DB::table('jobs')->insert([
+            'queue' => 'default',
+            'payload' => json_encode([
+                'displayName' => UploadToGoogleDriveJob::class,
+                'data' => ['command' => 'serialized-student_document-'.$documentId],
+            ]),
+            'attempts' => 0,
+            'reserved_at' => null,
+            'available_at' => time(),
+            'created_at' => time(),
+        ]);
+    }
+
+    public function test_rc01_pending_with_stale_receipt_but_queued_job_is_not_duplicated(): void
+    {
+        config()->set('queue.default', 'database');
+
+        $document = $this->createDocument([
+            'status' => StudentDocument::STATUS_PENDING,
+            'gdrive_dispatch_token' => 'old-receipt',
+            'gdrive_dispatched_at' => now()->subHours(3),
+        ], now()->subMinutes(30));
+        $this->archiveScoped($document, 1, 'pdf');
+
+        $this->insertQueuedUploadJob((string) $document->id);
+
+        $output = $this->recovery(10);
+
+        $this->assertStringContainsString('dispatched=0', $output);
+        $this->assertStringContainsString('queued_present=1', $output);
+        Queue::assertNothingPushed();
+        $this->assertSame('old-receipt', $document->fresh()->gdrive_dispatch_token);
+    }
+
+    public function test_rc01_stale_receipt_without_queued_job_is_still_reaped(): void
+    {
+        config()->set('queue.default', 'database');
+
+        $document = $this->createDocument([
+            'status' => StudentDocument::STATUS_PENDING,
+            'gdrive_dispatch_token' => 'old-receipt',
+            'gdrive_dispatched_at' => now()->subHours(3),
+        ], now()->subMinutes(30));
+        $this->archiveScoped($document, 1, 'pdf');
+
+        $output = $this->recovery(10);
+
+        $this->assertStringContainsString('dispatched=1', $output);
+        $this->assertStringContainsString('queued_present=0', $output);
+        Queue::assertPushed(UploadToGoogleDriveJob::class, 1);
+    }
+
+    public function test_rc01_stale_uploading_with_queued_retry_job_is_not_duplicated(): void
+    {
+        config()->set('queue.default', 'database');
+
+        $document = $this->createDocument([
+            'status' => StudentDocument::STATUS_UPLOADING,
+            'gdrive_dispatch_token' => 'old-receipt',
+            'gdrive_dispatched_at' => now()->subHours(3),
+        ], now()->subMinutes(30));
+        $this->archiveScoped($document, 1, 'pdf');
+
+        $this->insertQueuedUploadJob((string) $document->id);
+
+        $output = $this->recovery(10);
+
+        $this->assertStringContainsString('dispatched=0', $output);
+        $this->assertStringContainsString('queued_present=1', $output);
+        Queue::assertNothingPushed();
+        $this->assertSame(StudentDocument::STATUS_UPLOADING, $document->fresh()->status);
     }
 
     public function test_c1_07_recovery_never_reuploads_superseded_or_uploaded_version(): void
@@ -779,7 +1038,7 @@ class Wp051434GdriveRemediationTest extends TestCase
         $this->assertSame(StudentDocument::STATUS_UPLOADED, $document->status);
     }
 
-    public function test_c4_02_missing_archive_increments_only_recovery_attempts(): void
+    public function test_c4_02_missing_archive_increments_only_pre_dispatch_failures(): void
     {
         $document = $this->createDocument();
 
@@ -787,8 +1046,11 @@ class Wp051434GdriveRemediationTest extends TestCase
 
         $document->refresh();
 
+        // RC-02: arsip hilang = kegagalan pra-dispatch; recovery_attempts hanya
+        // untuk dispatch yang benar-benar diklaim.
         $this->assertSame(0, (int) $document->upload_retries);
-        $this->assertSame(1, (int) $document->recovery_attempts);
+        $this->assertSame(1, (int) $document->pre_dispatch_failures);
+        $this->assertSame(0, (int) $document->recovery_attempts);
     }
 
     // ── C.5: konsistensi reason ─────────────────────────────────────────
@@ -947,6 +1209,8 @@ class Wp051434GdriveRemediationTest extends TestCase
         $document = $this->createDocument([
             'upload_version' => 1,
             'status' => StudentDocument::STATUS_PENDING,
+            'gdrive_dispatch_token' => 'stale-receipt-1',
+            'gdrive_dispatched_at' => now(),
         ]);
         $this->archiveScoped($document, 1, 'pdf');
 
@@ -960,7 +1224,7 @@ class Wp051434GdriveRemediationTest extends TestCase
             ]);
         });
 
-        (new UploadToGoogleDriveJob(self::DOC_TYPE, (string) $document->id, 1))->handle($drive);
+        (new UploadToGoogleDriveJob(self::DOC_TYPE, (string) $document->id, 1, 'stale-receipt-1'))->handle($drive);
 
         $document->refresh();
 
@@ -977,6 +1241,8 @@ class Wp051434GdriveRemediationTest extends TestCase
         $document = $this->createDocument([
             'upload_version' => 1,
             'status' => StudentDocument::STATUS_PENDING,
+            'gdrive_dispatch_token' => 'stale-receipt-1',
+            'gdrive_dispatched_at' => now(),
         ]);
         $this->archiveScoped($document, 1, 'pdf');
 
@@ -990,7 +1256,7 @@ class Wp051434GdriveRemediationTest extends TestCase
             throw new RuntimeException('Permanent Google Drive 403 error');
         });
 
-        $job = new UploadToGoogleDriveJob(self::DOC_TYPE, (string) $document->id, 1);
+        $job = new UploadToGoogleDriveJob(self::DOC_TYPE, (string) $document->id, 1, 'stale-receipt-1');
 
         try {
             $job->handle($drive);
@@ -1014,6 +1280,8 @@ class Wp051434GdriveRemediationTest extends TestCase
         $document = $this->createDocument([
             'upload_version' => 2,
             'status' => StudentDocument::STATUS_PENDING,
+            'gdrive_dispatch_token' => 'receipt-v2',
+            'gdrive_dispatched_at' => now(),
         ]);
 
         Storage::disk('local')->put('archives/student_document/'.$document->id.'.pdf', '%PDF-1.4 versi lama');
@@ -1021,7 +1289,7 @@ class Wp051434GdriveRemediationTest extends TestCase
 
         $drive = $this->recordingDrive();
 
-        (new UploadToGoogleDriveJob(self::DOC_TYPE, (string) $document->id, 2))->handle($drive);
+        (new UploadToGoogleDriveJob(self::DOC_TYPE, (string) $document->id, 2, 'receipt-v2'))->handle($drive);
 
         $document->refresh();
 
@@ -1038,13 +1306,15 @@ class Wp051434GdriveRemediationTest extends TestCase
         $document = $this->createDocument([
             'upload_version' => 2,
             'status' => StudentDocument::STATUS_PENDING,
+            'gdrive_dispatch_token' => 'receipt-v2',
+            'gdrive_dispatched_at' => now(),
         ]);
 
         Storage::disk('local')->put('archives/student_document/'.$document->id.'.pdf', '%PDF-1.4 versi lama');
 
         $drive = $this->recordingDrive();
 
-        (new UploadToGoogleDriveJob(self::DOC_TYPE, (string) $document->id, 2))->handle($drive);
+        (new UploadToGoogleDriveJob(self::DOC_TYPE, (string) $document->id, 2, 'receipt-v2'))->handle($drive);
 
         $document->refresh();
 

@@ -60,6 +60,7 @@ class StudentDocument extends Model
         'upload_retries',
         'upload_version',
         'recovery_attempts',
+        'pre_dispatch_failures',
         'previous_gdrive_file_id',
         'previous_gdrive_view_url',
         'superseded_at',
@@ -79,6 +80,7 @@ class StudentDocument extends Model
             'upload_retries' => 'integer',
             'upload_version' => 'integer',
             'recovery_attempts' => 'integer',
+            'pre_dispatch_failures' => 'integer',
             'superseded_at' => 'datetime',
             'gdrive_dispatched_at' => 'datetime',
         ];

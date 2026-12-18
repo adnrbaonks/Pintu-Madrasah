@@ -195,10 +195,13 @@ class Wp05142GdriveDispatchRetryTest extends TestCase
 
         Queue::assertPushed(UploadToGoogleDriveJob::class, 1);
 
-        // Dua pengiriman UploadToGoogleDriveJob untuk dokumen yang sama hanya mengunggah 1 kali ke Google Drive
+        // Dua pengiriman UploadToGoogleDriveJob untuk dokumen yang sama hanya mengunggah 1 kali ke Google Drive.
+        // Jalankan job yang benar-benar ter-dispatch (membawa snapshot versi + receipt produksi).
         $drive = $this->fakeDrive();
-        (new UploadToGoogleDriveJob('student_document', $document->id))->handle($drive);
-        (new UploadToGoogleDriveJob('student_document', $document->id))->handle($drive);
+        $queuedJob = Queue::pushed(UploadToGoogleDriveJob::class)->first();
+        $this->assertNotNull($queuedJob);
+        $queuedJob->handle($drive);
+        $queuedJob->handle($drive);
 
         $document->refresh();
 

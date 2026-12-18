@@ -150,6 +150,19 @@ jobs:
           QUEUE_CONNECTION: redis
         run: ./vendor/bin/phpunit tests/Feature/RedisQueueOutboxIntegrationTest.php
 
+      # CONC-01 (WP0.5.14.3.4.4): bukti distributed lock lintas proses nyata
+      # pada MySQL 8 + Redis sungguhan. Skrip menolak database non-khusus,
+      # sehingga dipakai database disposable `pintu_concurrency`.
+      - name: Cross-process recovery concurrency (MySQL 8 + Redis)
+        env:
+          DB_DATABASE: pintu_concurrency
+          QUEUE_CONNECTION: database
+        run: |
+          mysql -h 127.0.0.1 -uroot -proot -e "DROP DATABASE IF EXISTS pintu_concurrency; CREATE DATABASE pintu_concurrency CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
+          php artisan migrate --force --no-interaction
+          php tests/Concurrency/redis_recovery_concurrency.php
+          mysql -h 127.0.0.1 -uroot -proot -e "DROP DATABASE IF EXISTS pintu_concurrency;"
+
   build-assets:
     name: Build frontend assets
     runs-on: ubuntu-latest

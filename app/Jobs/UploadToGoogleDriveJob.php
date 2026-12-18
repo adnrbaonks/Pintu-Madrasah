@@ -132,6 +132,13 @@ class UploadToGoogleDriveJob implements ShouldQueue
                     return ['state' => 'already_uploaded', 'model' => $model];
                 }
 
+                // Fail closed (WP0.5.14.3.4.4 / VI-01): payload student_document
+                // tanpa snapshot versi+token di luar kompatibilitas legacy v1
+                // tidak boleh mengklaim submission terbaru.
+                if ($this->isUnidentifiedDispatch($model)) {
+                    return ['state' => 'unidentified', 'model' => $model];
+                }
+
                 if (! $this->isDispatchSnapshotCurrent($model)) {
                     return ['state' => 'stale', 'model' => $model];
                 }
@@ -158,6 +165,12 @@ class UploadToGoogleDriveJob implements ShouldQueue
 
             if ($claim['state'] === 'already_uploaded') {
                 Log::info("UploadToGoogleDriveJob: Already uploaded, skipping duplicate upload. Type: {$this->type}, ID: {$this->modelId}");
+
+                return;
+            }
+
+            if ($claim['state'] === 'unidentified') {
+                Log::warning("UploadToGoogleDriveJob: Payload tanpa snapshot versi/token ditolak (fail closed); dispatch ulang dengan upload_version + dispatch_token yang valid. Type: {$this->type}, ID: {$this->modelId}");
 
                 return;
             }
@@ -268,6 +281,16 @@ class UploadToGoogleDriveJob implements ShouldQueue
                 // Job dengan snapshot versi tetapi tidak pernah memegang claim
                 // tidak boleh menandai kegagalan milik submission lain.
                 if ($this->claimedVersion === null && $this->uploadVersion !== null) {
+                    return;
+                }
+
+                // Fail closed (VI-01): callback payload lama tanpa identitas
+                // hanya boleh menandai kegagalan dokumen v1 tanpa receipt;
+                // submission baru tidak boleh diubah oleh job lama.
+                if ($this->claimedVersion === null
+                    && ! $this->isLegacyPayloadAllowed($model)) {
+                    Log::warning("UploadToGoogleDriveJob: Callback failed() payload lama tanpa snapshot versi/token ditolak (fail closed). Type: {$this->type}, ID: {$this->modelId}");
+
                     return;
                 }
             }
@@ -414,6 +437,39 @@ class UploadToGoogleDriveJob implements ShouldQueue
 
             return true;
         });
+    }
+
+    /**
+     * Payload membawa identitas dispatch lengkap untuk student_document:
+     * snapshot versi + token receipt. Produksi selalu mengirim keduanya.
+     */
+    private function hasDispatchIdentity(): bool
+    {
+        return $this->uploadVersion !== null && $this->dispatchToken !== null;
+    }
+
+    /**
+     * Kompatibilitas terbatas untuk payload yang sudah berada di queue sebelum
+     * skema versi/receipt ada (WP0.5.14.3.4.4 / VI-01). Payload tanpa identitas
+     * hanya boleh memproses submission versi 1 yang belum memiliki receipt:
+     * itu satu-satunya submission yang mungkin menjadi asal payload lama.
+     * Re-upload menaikkan versi, recovery merotasi token, sehingga payload
+     * lama otomatis ditolak pada submission baru atau yang sudah diklaim ulang.
+     */
+    private function isLegacyPayloadAllowed(StudentDocument $model): bool
+    {
+        return $this->uploadVersion === null
+            && $this->dispatchToken === null
+            && $model->currentUploadVersion() === 1
+            && $model->gdrive_dispatch_token === null;
+    }
+
+    private function isUnidentifiedDispatch(Model $model): bool
+    {
+        return $this->type === 'student_document'
+            && $model instanceof StudentDocument
+            && ! $this->hasDispatchIdentity()
+            && ! $this->isLegacyPayloadAllowed($model);
     }
 
     /**

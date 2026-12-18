@@ -907,7 +907,9 @@ class GoogleDriveService
                 'gdrive_view_url' => $result->getWebViewLink(),
             ];
         } catch (\Exception $e) {
-            Log::error('[GDRIVE] Error uploading file', ['error' => $e->getMessage()]);
+            Log::error('[GDRIVE] Error uploading file', [
+                'error' => SensitiveDataRedactor::redactThrowable($e, 240),
+            ]);
 
             return null;
         }
@@ -979,7 +981,10 @@ class GoogleDriveService
 
             return $this->service->files->create($folder, ['fields' => 'id'])->getId();
         } catch (\Exception $e) {
-            Log::warning('[GDRIVE] Gagal siapkan folder', ['name' => $name, 'error' => $e->getMessage()]);
+            Log::warning('[GDRIVE] Gagal siapkan folder', [
+                'name' => $name,
+                'error' => SensitiveDataRedactor::redactThrowable($e, 240),
+            ]);
 
             return null;
         }

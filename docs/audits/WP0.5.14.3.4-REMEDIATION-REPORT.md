@@ -395,6 +395,57 @@ Skip pada SQLite adalah test yang memang self-skip karena Redis tidak tersedia d
 
 ---
 
+## F.7 — Critical Findings Remediation (WP0.5.14.3.4.4)
+
+Remediasi atas lima temuan audit independen `docs/audits/WP0.5.14.3.4.3-FINAL-CODE-REVIEW.md` (VI-01, RC-01, SEC-01, RC-02, CONC-01).
+
+### Keputusan desain yang perlu diketahui reviewer
+
+1. **VI-01 — fail closed dengan satu allowance legacy terbatas.** Payload `UploadToGoogleDriveJob` tanpa `upload_version`+`dispatch_token` untuk `student_document` kini ditolak (state `unidentified`) pada klaim maupun `failed()`. Satu-satunya pengecualian: payload tanpa identitas HANYA boleh memproses dokumen versi 1 yang belum pernah memiliki receipt (`gdrive_dispatch_token === null`) — itu satu-satunya submission yang mungkin menjadi asal payload pra-remediasi yang masih tertinggal di queue. Re-upload menaikkan versi dan recovery merotasi token, sehingga payload lama otomatis ditolak pada submission baru. Type non-student (photo/ppdb/mutation/staff_document) tidak memakai skema versi dan tidak terpengaruh gate ini.
+2. **RC-02 — counter terpisah, bukan eskalasi status.** Opsi "mark failed permanen saat arsip hilang" ditolak karena satu insiden storage sesaat (mis. mount hilang sementara) dapat menandai massal dokumen yang sebenarnya sehat sebagai gagal permanen. Sebagai gantinya ditambahkan kolom aditif `pre_dispatch_failures` (migrasi `2026_12_17_000001`): kegagalan pra-dispatch (arsip hilang, exception sebelum klaim) menambah counter ini; `recovery_attempts` tetap hanya untuk dispatch yang benar-benar diklaim. Budget operator (exhausted/needs_operator) kini memperhitungkan kedua counter, sehingga perilaku eskalasi lama tetap ada tanpa mencampur semantik.
+3. **RC-01 — dua lapis perlindungan.** (a) Floor cutoff receipt diturunkan dari mekanisme queue: `retry_after` + `retry_until_minutes` + total backoff job + margin 300 detik; nilai konfigurasi tetap menjadi batas bawah. (b) Queue-presence guard: pada driver `database`, kandidat yang payload job upload-nya masih terlihat di tabel `jobs` dilewati (`queued_present`). Keterbatasan yang jujur: guard (b) hanya efektif untuk driver database; pada driver lain (redis/sqs/sync) perlindungan tersisa adalah fencing token + idempotensi upload, sehingga duplicate dispatch maksimum bersifat eksternal-call, bukan korupsi data.
+4. **CONC-01 — skrip diperkuat, bukan dihapus.** Guard database khusus (nama wajib memuat "concurrency", koneksi aktif diverifikasi), preflight Redis, cleanup ter-scope ke marker `concurrency_probe`, repetition loop (`PINTU_CONCURRENCY_RUNS`, default 3), dan keterbatasan "tidak ada barrier atomik" didokumentasikan di header skrip. CI menjalankan skrip pada database disposable `pintu_concurrency` di job MySQL 8 + Redis.
+
+### Perubahan kode
+
+| Temuan | File | Perubahan |
+|---|---|---|
+| VI-01 | `app/Jobs/UploadToGoogleDriveJob.php` | `isUnidentifiedDispatch()`/`hasDispatchIdentity()`/`isLegacyPayloadAllowed()`; klaim mengembalikan state `unidentified`; gate `failed()` untuk payload tanpa identitas |
+| RC-01 | `app/Console/Commands/RecoverStuckStudentDocumentsCommand.php` | `pendingReapCutoff()` (floor turunan queue), `hasQueuedDispatchJob()`, stat `queued_present` |
+| RC-02 | migrasi `2026_12_17_000001_...`, `app/Models/StudentDocument.php`, command | kolom `pre_dispatch_failures`, `recordPreDispatchFailure()`, scope exhausted/operator/candidate/claim mencakup counter baru |
+| SEC-01 | `app/Services/GoogleDriveService.php` | `uploadFile` + `findOrCreateFolder` kini log lewat `SensitiveDataRedactor::redactThrowable()` |
+| CONC-01 | `tests/Concurrency/redis_recovery_concurrency.php`, `.github/workflows/ci.yml` | guard/preflight/repetition/cleanup ter-scope; step CI "Cross-process recovery concurrency" |
+
+### Regression test baru & disesuaikan
+
+Baru: `test_vi01_legacy_payload_without_identity_is_fail_closed_on_newer_version`, `test_vi01_legacy_failed_callback_cannot_mark_newer_version_failed`, `test_vi01_legacy_payload_is_rejected_when_receipt_already_rotated`, `test_vi01_legacy_payload_still_processes_untouched_v1_document`, `test_vi01_version_only_payload_without_token_is_fail_closed`, `test_sec01_upload_file_exception_logs_are_redacted`, `test_sec01_find_or_create_folder_exception_logs_are_redacted`, `test_rc01_pending_with_stale_receipt_but_queued_job_is_not_duplicated`, `test_rc01_stale_receipt_without_queued_job_is_still_reaped`, `test_rc01_stale_uploading_with_queued_retry_job_is_not_duplicated`.
+
+Disesuaikan (semantik diperbarui, cakupan dipertahankan): `test_c1_06` (dispatch dengan versi+token, sesuai produksi), `test_c1_12`/`test_c1_13`/`test_c2_10`/`test_c2_11` (setup receipt), `test_c4_02` → `test_c4_02_missing_archive_increments_only_pre_dispatch_failures`, `Wp051433` test_recovery_01/02/03/08/09 (counter pra-dispatch), duplicate-delivery test di `Wp05142` (memakai job yang benar-benar di-queue). Tidak ada test yang dihapus atau dinonaktifkan.
+
+### Hasil pengujian (lokal)
+
+| Gate | Hasil |
+|---|---|
+| Suite Google Drive terkait (Wp051434+Wp051433+Wp05143+Wp05142, SQLite/array) | **90 tests, 89 passed, 1 skipped, 441 assertions — PASS** |
+| Full suite SQLite (`GOOGLE_DRIVE_LOCK_STORE=array`) | **PASS** — 369 tests, 362 passed, 7 skipped, 3.126 assertions |
+| Full suite MySQL 8 + Redis (`GOOGLE_DRIVE_LOCK_STORE=redis`) | **PASS** — 369 tests, 368 passed, 1 skipped, 3.230 assertions |
+| Skrip konkurensi lintas-proses (MySQL 8 + Redis, 3 run) | **PASS** — setiap run: tepat 1 dispatch, status `pending`, receipt terisi, versi 1; worker kalah `busy=1` (lock) |
+| `vendor/bin/pint --test app config database routes tests bootstrap/app.php` | **PASS** |
+| `php artisan schedule:list` | **PASS** — 4 jadwal termasuk recovery tiap 5 menit |
+| `npm run build` | **PASS** |
+| CI 4/4 + concurrency step | CI_RESULT |
+
+### Catatan flakiness (transparansi)
+
+Dua test timing-sensitive pernah gagal dengan signature yang sama (`expected 1, got 0`) HANYA ketika tiga proses pengujian berlomba merebut CPU secara bersamaan (full suite MySQL+Redis + full suite SQLite testdox + skrip konkurensi berjalan paralel di mesin yang sama): `Wp051431GdriveLookupHardeningTest::test_14_and_15_...` dan `Wp05143GdriveConcurrencyRecoveryTest::test_lock_contention_does_not_exhaust_retry_budget_or_mark_document_failed`. Bukti:
+
+1. Kedua test LULUS pada seluruh run bersih: full suite SQLite solo (362 passed), full suite MySQL 8 + Redis (368 passed), dan run terisolasi masing-masing dengan Redis aktif (11 dan 12 assertions).
+2. Kegagalan hanya teramati di bawah beban 3-proses; loop tunggu lock `block(5)` bersifat timing-sensitive terhadap starvisi CPU.
+3. Flake ini pre-existing: signature kegagalan yang sama juga muncul pada run audit WP0.5.14.3.4.3 (sebelum kode remediasi ini ada).
+4. Gate VI-01 diverifikasi tidak mengubah jalur kedua test tersebut (dokumen uji v1 tanpa receipt → `isLegacyPayloadAllowed()` true → perilaku identik dengan pra-remediasi).
+
+Kedua test tidak diubah/dinonaktifkan. CI menjalankan setiap job di kontainer terisolasi sehingga kondisi 3-proses-satu-mesin tidak terjadi di CI. Jika flake ini ingin ditangani secara struktural (mis. retry-on-flake atau barrier eksplisit di test), itu pekerjaan terpisah di luar scope WP0.5.14.3.4.4.
+
 ## G. Remaining Risks
 
 1. ~~Ketergantungan stack.~~ **SELESAI** — PR #13 (`f834eb9`) dan PR #14 (`da31010`) sudah merged; PR #15 sudah rebase langsung di atas `main`, sehingga tidak ada lagi commit PR #13/#14 di diff-nya.

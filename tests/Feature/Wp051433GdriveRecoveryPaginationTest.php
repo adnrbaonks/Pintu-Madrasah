@@ -113,8 +113,10 @@ class Wp051433GdriveRecoveryPaginationTest extends TestCase
 
         $this->assertStringContainsString('found=1', $first);
         $this->assertStringContainsString('missing_archive=1', $first);
-        // C.4: kegagalan pra-dispatch menaikkan recovery_attempts, bukan upload_retries.
-        $this->assertSame(1, $missing->fresh()->recovery_attempts);
+        // C.4 + RC-02: kegagalan pra-dispatch menaikkan pre_dispatch_failures,
+        // bukan recovery_attempts (hanya untuk dispatch yang diklaim).
+        $this->assertSame(1, $missing->fresh()->pre_dispatch_failures);
+        $this->assertSame(0, $missing->fresh()->recovery_attempts);
         $this->assertSame(0, $missing->fresh()->upload_retries);
         Queue::assertNothingPushed();
 
@@ -132,14 +134,16 @@ class Wp051433GdriveRecoveryPaginationTest extends TestCase
 
         $this->runRecovery(1);
 
-        $this->assertSame(1, $document->fresh()->recovery_attempts);
+        $this->assertSame(1, $document->fresh()->pre_dispatch_failures);
+        $this->assertSame(0, $document->fresh()->recovery_attempts);
         $this->assertSame(0, $document->fresh()->upload_retries);
         $this->assertTrue(Cache::has('student_document:gdrive_recovery_cooldown:'.$document->id));
 
         $second = $this->runRecovery(1);
 
         $this->assertStringContainsString('cooldown=1', $second);
-        $this->assertSame(1, $document->fresh()->recovery_attempts);
+        $this->assertSame(1, $document->fresh()->pre_dispatch_failures);
+        $this->assertSame(0, $document->fresh()->recovery_attempts);
         Queue::assertNothingPushed();
     }
 
@@ -150,7 +154,8 @@ class Wp051433GdriveRecoveryPaginationTest extends TestCase
         $this->putLocalArchive($valid);
 
         $this->runRecovery(1);
-        $this->assertSame(1, $failed->fresh()->recovery_attempts);
+        $this->assertSame(1, $failed->fresh()->pre_dispatch_failures);
+        $this->assertSame(0, $failed->fresh()->recovery_attempts);
         Queue::assertNothingPushed();
 
         $this->runRecovery(1);
@@ -265,7 +270,8 @@ class Wp051433GdriveRecoveryPaginationTest extends TestCase
 
         $this->assertStringContainsString('failed=1', $output);
         $this->assertStringContainsString('dispatched=1', $output);
-        $this->assertSame(1, $missing->fresh()->recovery_attempts);
+        $this->assertSame(1, $missing->fresh()->pre_dispatch_failures);
+        $this->assertSame(0, $missing->fresh()->recovery_attempts);
         $this->assertSame(StudentDocument::STATUS_PENDING, $valid->fresh()->status);
         Queue::assertPushed(UploadToGoogleDriveJob::class, 1);
     }
@@ -273,14 +279,17 @@ class Wp051433GdriveRecoveryPaginationTest extends TestCase
     public function test_recovery_09_retry_exhausted_document_is_identifiable_by_operator(): void
     {
         $document = $this->createRecoveryDocument([
-            'recovery_attempts' => 4,
+            'pre_dispatch_failures' => 4,
         ], now()->subMinutes(20));
 
         $first = $this->runRecovery(1);
 
         $this->assertStringContainsString('needs_operator=1', $first);
         $this->assertStringContainsString($document->id, $first);
-        $this->assertSame(5, $document->fresh()->recovery_attempts);
+        // RC-02: exhausted pra-dispatch tetap terdeteksi operator, tanpa
+        // menyentuh recovery_attempts (counter dispatch yang diklaim).
+        $this->assertSame(5, $document->fresh()->pre_dispatch_failures);
+        $this->assertSame(0, $document->fresh()->recovery_attempts);
         Queue::assertNothingPushed();
 
         $second = $this->runRecovery(1);

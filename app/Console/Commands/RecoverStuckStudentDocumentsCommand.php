@@ -6,6 +6,7 @@ use App\Jobs\UploadToGoogleDriveJob;
 use App\Models\StudentDocument;
 use App\Support\SensitiveDataRedactor;
 use Illuminate\Console\Command;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
@@ -38,7 +39,7 @@ class RecoverStuckStudentDocumentsCommand extends Command
 
         $maxAttempts = max(1, min(20, (int) config('services.google_drive.recovery_max_attempts', 5)));
         $cutoff = now()->subMinutes($staleMinutes);
-        $pendingReapCutoff = now()->subMinutes(max(1, (int) config('services.google_drive.recovery_pending_reap_minutes', 60)));
+        $pendingReapCutoff = $this->pendingReapCutoff();
         $uploadingCutoff = now()->subMinutes(max(1, (int) config('services.google_drive.recovery_uploading_stale_minutes', 15)));
         $cache = $this->lockRepository();
 
@@ -57,7 +58,8 @@ class RecoverStuckStudentDocumentsCommand extends Command
             ->where(function ($query) use ($maxAttempts) {
                 $query->where(function ($attempts) use ($maxAttempts) {
                     $attempts->where('upload_retries', '>=', $maxAttempts)
-                        ->orWhere('recovery_attempts', '>=', $maxAttempts);
+                        ->orWhere('recovery_attempts', '>=', $maxAttempts)
+                        ->orWhere('pre_dispatch_failures', '>=', $maxAttempts);
                 });
             });
         $this->applyRecoverableStatusScope($exhaustedQuery, $pendingReapCutoff);
@@ -70,7 +72,8 @@ class RecoverStuckStudentDocumentsCommand extends Command
                 $query->where(function ($exhausted) use ($maxAttempts, $pendingReapCutoff) {
                     $exhausted->where(function ($attempts) use ($maxAttempts) {
                         $attempts->where('upload_retries', '>=', $maxAttempts)
-                            ->orWhere('recovery_attempts', '>=', $maxAttempts);
+                            ->orWhere('recovery_attempts', '>=', $maxAttempts)
+                            ->orWhere('pre_dispatch_failures', '>=', $maxAttempts);
                     });
                     $this->applyRecoverableStatusScope($exhausted, $pendingReapCutoff);
                 })->orWhere(function ($permanent) {
@@ -100,6 +103,7 @@ class RecoverStuckStudentDocumentsCommand extends Command
             'busy' => 0,
             'cooldown' => 0,
             'missing_archive' => 0,
+            'queued_present' => 0,
             'failed' => 0,
             'dispatch_failed' => 0,
             'needs_operator' => $operatorCount,
@@ -152,13 +156,25 @@ class RecoverStuckStudentDocumentsCommand extends Command
                     continue;
                 }
 
+                // RC-01: jangan duplikasi job upload yang masih valid menunggu
+                // worker di queue, meskipun receipt-nya sudah melewati cutoff.
+                if ($this->hasQueuedDispatchJob($fresh)) {
+                    $stats['queued_present']++;
+                    $stats['skipped']++;
+
+                    continue;
+                }
+
                 $archivePath = $fresh->findArchivePath();
                 if ($archivePath === null) {
                     $stats['missing_archive']++;
                     $stats['failed']++;
                     $stats['reasons']['missing_archive'] = ($stats['reasons']['missing_archive'] ?? 0) + 1;
 
-                    $attempts = $this->recordRecoveryFailure($fresh);
+                    // RC-02: arsip hilang adalah kegagalan pra-dispatch, bukan
+                    // dispatch yang diklaim; gunakan counter terpisah agar
+                    // recovery_attempts tetap mencerminkan klaim aktual.
+                    $attempts = $this->recordPreDispatchFailure($fresh);
                     if ($attempts !== null && $attempts >= $maxAttempts) {
                         $stats['needs_operator']++;
                         $stats['newly_exhausted']++;
@@ -224,12 +240,20 @@ class RecoverStuckStudentDocumentsCommand extends Command
                 $stats['failed']++;
                 $stats['reasons']['dispatch_exception'] = ($stats['reasons']['dispatch_exception'] ?? 0) + 1;
 
-                $attempts = $this->recordRecoveryFailure($candidate);
+                // RC-02: exception pada kandidat yang belum diklaim bukan
+                // percobaan dispatch; catat pada counter pra-dispatch.
+                $attempts = $this->recordPreDispatchFailure($candidate);
                 if ($attempts !== null && $attempts >= $maxAttempts) {
                     $stats['needs_operator']++;
                     $stats['newly_exhausted']++;
                     $operatorDocumentIds[] = $candidate->id;
                 }
+
+                Log::warning('[RECOVERY] Kandidat gagal diproses sebelum claim.', [
+                    'document_id' => $candidate->id,
+                    'exception_class' => $e::class,
+                    'exception' => SensitiveDataRedactor::redactThrowable($e, 240),
+                ]);
             } finally {
                 $dispatchLock->release();
                 $this->writeCursor($cache, $candidate);
@@ -246,13 +270,14 @@ class RecoverStuckStudentDocumentsCommand extends Command
         }
 
         $this->info(sprintf(
-            'Pemulihan dokumen selesai — found=%d, dispatched=%d, skipped=%d, busy=%d, cooldown=%d, missing_archive=%d, failed=%d, dispatch_failed=%d, needs_operator=%d, exhausted=%d',
+            'Pemulihan dokumen selesai — found=%d, dispatched=%d, skipped=%d, busy=%d, cooldown=%d, missing_archive=%d, queued_present=%d, failed=%d, dispatch_failed=%d, needs_operator=%d, exhausted=%d',
             $stats['found'],
             $stats['dispatched'],
             $stats['skipped'],
             $stats['busy'],
             $stats['cooldown'],
             $stats['missing_archive'],
+            $stats['queued_present'],
             $stats['failed'],
             $stats['dispatch_failed'],
             $stats['needs_operator'],
@@ -343,6 +368,10 @@ class RecoverStuckStudentDocumentsCommand extends Command
             ->where(function ($query) use ($maxAttempts) {
                 $query->whereNull('recovery_attempts')
                     ->orWhere('recovery_attempts', '<', $maxAttempts);
+            })
+            ->where(function ($query) use ($maxAttempts) {
+                $query->whereNull('pre_dispatch_failures')
+                    ->orWhere('pre_dispatch_failures', '<', $maxAttempts);
             });
 
         if ($cursor !== null) {
@@ -377,7 +406,7 @@ class RecoverStuckStudentDocumentsCommand extends Command
         ?string $token = null
     ): int {
         $token ??= (string) Str::uuid();
-        $pendingReapCutoff = now()->subMinutes(max(1, (int) config('services.google_drive.recovery_pending_reap_minutes', 60)));
+        $pendingReapCutoff = $this->pendingReapCutoff();
         $uploadingCutoff = now()->subMinutes(max(1, (int) config('services.google_drive.recovery_uploading_stale_minutes', 15)));
 
         $statuses = [
@@ -404,6 +433,10 @@ class RecoverStuckStudentDocumentsCommand extends Command
             ->where(function ($query) use ($maxAttempts) {
                 $query->whereNull('recovery_attempts')
                     ->orWhere('recovery_attempts', '<', $maxAttempts);
+            })
+            ->where(function ($query) use ($maxAttempts) {
+                $query->whereNull('pre_dispatch_failures')
+                    ->orWhere('pre_dispatch_failures', '<', $maxAttempts);
             });
 
         if ($document->status === StudentDocument::STATUS_FAILED) {
@@ -460,8 +493,51 @@ class RecoverStuckStudentDocumentsCommand extends Command
             ]);
     }
 
+    /**
+     * Cutoff receipt pending diturunkan dari mekanisme queue (RC-01):
+     * retry_after + retryUntil + total backoff + margin. Receipt tidak boleh
+     * dianggap kedaluwarsa lebih awal dari perkiraan waktu terburuk sebuah job
+     * valid masih berada di queue (release/backoff), agar reaper tidak
+     * menduplikasi pekerjaan yang masih menunggu worker. Nilai konfigurasi
+     * tetap menjadi batas bawah; floor ini menaikkan bila diperlukan.
+     *
+     * @return Carbon
+     */
+    private function pendingReapCutoff()
+    {
+        $configured = max(1, (int) config('services.google_drive.recovery_pending_reap_minutes', 60));
+        $queueConnection = (string) config('queue.default', 'sync');
+        $retryAfterSeconds = (int) config("queue.connections.{$queueConnection}.retry_after", 0);
+        $retryUntilSeconds = max(5, (int) config('services.google_drive.retry_until_minutes', 30)) * 60;
+        $backoffSeconds = array_sum((new UploadToGoogleDriveJob('student_document', '0'))->backoff);
+        $marginSeconds = 300;
+        $derivedFloorMinutes = (int) ceil(($retryAfterSeconds + $retryUntilSeconds + $backoffSeconds + $marginSeconds) / 60);
+
+        return now()->subMinutes(max($configured, $derivedFloorMinutes));
+    }
+
+    /**
+     * RC-01: bukti keberadaan job upload untuk dokumen ini di queue backend
+     * database. Hanya tersedia untuk driver database; backend lain tetap
+     * dilindungi fencing token + upload idempoten (lihat laporan audit).
+     */
+    private function hasQueuedDispatchJob(StudentDocument $document): bool
+    {
+        if (config('queue.default') !== 'database') {
+            return false;
+        }
+
+        return DB::table('jobs')
+            ->where('payload', 'like', '%UploadToGoogleDriveJob%')
+            ->where('payload', 'like', '%'.$document->id.'%')
+            ->exists();
+    }
+
     private function recordRecoveryFailure(StudentDocument $document): ?int
     {
+        // RC-02: hanya dipanggil untuk dispatch yang BENAR-BENAR diklaim
+        // (gagal setelah claim atomik). Kegagalan pra-dispatch memakai
+        // recordPreDispatchFailure() agar semantik counter tetap jelas.
         // Jangan menyentuh updated_at di sini: cooldown recovery dikelola eksplisit
         // oleh cache agar kegagalan berulang tidak langsung kembali ke batch berikutnya.
         // Counter terpisah dari upload_retries agar percobaan upload aktual tidak
@@ -482,6 +558,33 @@ class RecoverStuckStudentDocumentsCommand extends Command
         }
 
         $attempts = (int) StudentDocument::query()->whereKey($document->id)->value('recovery_attempts');
+        $this->applyRecoveryCooldown($document->id, $attempts);
+
+        return $attempts;
+    }
+
+    /**
+     * RC-02: kegagalan pra-dispatch (mis. arsip hilang, exception sebelum
+     * klaim) dicatat pada counter terpisah, bukan recovery_attempts.
+     */
+    private function recordPreDispatchFailure(StudentDocument $document): ?int
+    {
+        $updated = DB::table('student_documents')
+            ->where('id', $document->id)
+            ->whereNull('gdrive_file_id')
+            ->whereIn('status', [
+                StudentDocument::STATUS_AI_COMPLETED,
+                StudentDocument::STATUS_PENDING,
+                StudentDocument::STATUS_FAILED,
+                StudentDocument::STATUS_UPLOADING,
+            ])
+            ->increment('pre_dispatch_failures');
+
+        if ($updated === 0) {
+            return null;
+        }
+
+        $attempts = (int) StudentDocument::query()->whereKey($document->id)->value('pre_dispatch_failures');
         $this->applyRecoveryCooldown($document->id, $attempts);
 
         return $attempts;
